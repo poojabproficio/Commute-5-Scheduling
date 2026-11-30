@@ -4,8 +4,6 @@ import { TypeOrmModule } from '@nestjs/typeorm';
 
 import { EmployeeSchedule } from './entities/employee-schedule.entity.js';
 import { PairShiftMapping } from './entities/pair-shift-mapping.entity.js';
-import { ScheduleRequest } from './entities/schedule-request.entity.js';
-import { ScheduleRequestItem } from './entities/schedule-request-item.entity.js';
 
 import { Employee } from '../Employee/entities/employee.entity.js';
 import { Shift } from '../Shift/entities/shift.entity.js';
@@ -25,8 +23,8 @@ import { ScheduleViewerController } from './schedule-viewer.controller.js';
     TypeOrmModule.forFeature([
       EmployeeSchedule,
       PairShiftMapping,
-      ScheduleRequest,
-      ScheduleRequestItem,
+
+    
       Employee,
       Shift,
       Campus,
