@@ -565,68 +565,111 @@ export class ScheduleViewerService {
     });
   }
 
-  async updateShiftPair(
-    user: { sub: number; campusId: number },
-    mappingId: number,
-    dto: UpdateShiftPairDto,
-  ) {
-    const campusId = user.campusId;
+ 
+async updateShiftPair(
+  user: { sub: number; campusId: number },
+  mappingId: number,
+  dto: UpdateShiftPairDto,
+) {
+  const campusId = user.campusId;
 
-    const mapping = await this.pairShiftMappingRepository.findOne({
-      where: {
-        id: mappingId,
-        campus: { id: campusId },
-        deleted_at: IsNull(),
-      },
-      relations: {
-        campus: true,
-        shift: true,
-        pairedShift: true,
-      },
-    });
+  // 1. Find existing campus-wide mapping.
+  const mapping = await this.pairShiftMappingRepository.findOne({
+    where: {
+      id: mappingId,
+      campus: { id: campusId },
+      deleted_at: IsNull(),
+    },
+    relations: {
+      campus: true,
+      shift: true,
+      pairedShift: true,
+    },
+  });
 
-    if (!mapping) {
-      throw new NotFoundException(
-        'Shift pairing not found in the selected campus.',
-      );
-    }
-
-    const logoutShift = await this.shiftRepository.findOne({
-      where: {
-        id: dto.pairedShiftId,
-        campus: { id: campusId },
-        deleted_at: IsNull(),
-      },
-    });
-
-    if (!logoutShift) {
-      throw new NotFoundException(
-        'Logout shift not found in the selected campus.',
-      );
-    }
-
-    if (logoutShift.shiftDirection !== ShiftDirection.LOGOUT) {
-      throw new BadRequestException(
-        'The paired shift must be a LOGOUT shift.',
-      );
-    }
-
-    mapping.pairedShift = logoutShift;
-    mapping.updated_by = String(user.sub);
-
-    await this.pairShiftMappingRepository.save(mapping);
-
-    return this.pairShiftMappingRepository.findOne({
-      where: {
-        id: mapping.id,
-      },
-      relations: {
-        campus: true,
-        shift: true,
-        pairedShift: true,
-      },
-    });
+  if (!mapping) {
+    throw new NotFoundException(
+      'Shift pairing not found in the selected campus.',
+    );
   }
+
+  // 2. Validate new LOGIN shift.
+  const loginShift = await this.shiftRepository.findOne({
+    where: {
+      id: dto.shiftId,
+      campus: { id: campusId },
+      deleted_at: IsNull(),
+    },
+  });
+
+  if (!loginShift) {
+    throw new NotFoundException(
+      'Login shift not found in the selected campus.',
+    );
+  }
+
+  if (loginShift.shiftDirection !== ShiftDirection.LOGIN) {
+    throw new BadRequestException(
+      'The selected shift must be a LOGIN shift.',
+    );
+  }
+
+  // 3. Validate new LOGOUT shift.
+  const logoutShift = await this.shiftRepository.findOne({
+    where: {
+      id: dto.pairedShiftId,
+      campus: { id: campusId },
+      deleted_at: IsNull(),
+    },
+  });
+
+  if (!logoutShift) {
+    throw new NotFoundException(
+      'Logout shift not found in the selected campus.',
+    );
+  }
+
+  if (logoutShift.shiftDirection !== ShiftDirection.LOGOUT) {
+    throw new BadRequestException(
+      'The paired shift must be a LOGOUT shift.',
+    );
+  }
+
+  // 4. Prevent duplicate active LOGIN mappings.
+  const existingMapping =
+    await this.pairShiftMappingRepository.findOne({
+      where: {
+        campus: { id: campusId },
+        shift: { id: loginShift.id },
+        deleted_at: IsNull(),
+      },
+    });
+
+  if (existingMapping && existingMapping.id !== mappingId) {
+    throw new ConflictException(
+      'A shift pairing already exists for this campus and login shift.',
+    );
+  }
+
+  // 5. Update BOTH LOGIN and LOGOUT shifts.
+  mapping.shift = loginShift;
+  mapping.pairedShift = logoutShift;
+  mapping.updated_by = String(user.sub);
+
+  await this.pairShiftMappingRepository.save(mapping);
+
+  // 6. Return updated mapping.
+  return this.pairShiftMappingRepository.findOne({
+    where: {
+      id: mapping.id,
+    },
+    relations: {
+      campus: true,
+      shift: true,
+      pairedShift: true,
+    },
+  });
+}
 
   async deleteShiftPair(
     user: { sub: number; campusId: number },

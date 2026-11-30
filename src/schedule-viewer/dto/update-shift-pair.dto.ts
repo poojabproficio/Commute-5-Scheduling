@@ -1,4 +1,3 @@
-
 import { Type } from 'class-transformer';
 import {
   IsInt,
@@ -6,6 +5,11 @@ import {
 } from 'class-validator';
 
 export class UpdateShiftPairDto {
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  shiftId!: number;
+
   @Type(() => Number)
   @IsInt()
   @Min(1)
