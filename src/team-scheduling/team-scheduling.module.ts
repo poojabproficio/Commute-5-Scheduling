@@ -1,0 +1,38 @@
+
+import { Module } from '@nestjs/common';
+import { TypeOrmModule } from '@nestjs/typeorm';
+
+import { Campus } from '../campus/entities/campus.entity.js';
+import { Employee } from '../Employee/entities/employee.entity.js';
+
+import { Project } from './entities/project.entity.js';
+import { ProjectEmployeeMapping } from './entities/project-employee-mapping.entity.js';
+import { UserEmployeeMapping } from './entities/user-employee-mapping.entity.js';
+
+import { TeamSchedulingService } from './team-scheduling.service.js';
+import { TeamSchedulingController } from './team-scheduling.controller.js';
+
+import { TeamSchedule } from './entities/team-schedule.entity.js';
+import { Schedule } from '../scheduling/entities/scheduling.entity.js';
+import { Holiday } from '../holiday/entities/holiday.entity/holiday.entity.js';
+
+
+
+@Module({
+    imports: [
+        TypeOrmModule.forFeature([
+            Campus,
+            Employee,
+            Project,
+            ProjectEmployeeMapping,
+            UserEmployeeMapping,
+            TeamSchedule,
+            Schedule,
+            Holiday,
+        ]),
+    ],
+    controllers: [TeamSchedulingController],
+    providers: [TeamSchedulingService],
+    exports: [TeamSchedulingService],
+})
+export class TeamSchedulingModule { }
