@@ -42,7 +42,19 @@ export class PermissionsGuard implements CanActivate {
     const request = context.switchToHttp().getRequest();
     const user = request.user;
 
-    if (!user || !user.roleId) {
+    if (!user) {
+      throw new UnauthorizedException('User authentication required');
+    }
+
+    // Employee tokens do not currently contain roleId.
+    // Their authorization must be handled separately
+    // by the relevant controller/service.
+    if (user.accountType === 'EMPLOYEE') {
+      return true;
+    }
+
+    // Normal User authentication requires roleId.
+    if (!user.roleId) {
       throw new UnauthorizedException('User authentication required');
     }
 

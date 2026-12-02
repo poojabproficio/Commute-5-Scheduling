@@ -8,7 +8,7 @@ import { UserCampus } from '../user/entities/user-campus.entity.js';
 import { Campus } from '../campus/entities/campus.entity.js';
 import { Role } from '../role/entities/role.entity.js';
 import { PasswordPolicy } from '../password-policy/entities/password-policy.entity.js';
-
+import { Employee } from '../Employee/entities/employee.entity.js';
 import { JwtStrategy } from './strategies/jwt.strategy.js';
 import { JwtAuthGuard } from './guards/jwt-auth.guard.js';
 
@@ -24,6 +24,7 @@ import { JwtAuthGuard } from './guards/jwt-auth.guard.js';
       Campus,
       Role,
       PasswordPolicy,
+      Employee
     ]),
   ],
 

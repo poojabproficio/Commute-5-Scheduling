@@ -23,7 +23,8 @@ export class Employee extends BaseAuditEntity {
     length: 150,
   })
   employeeName!: string;
-
+@Column({ name: 'tokenVersion', type: 'int', default: 0 })
+tokenVersion!: number;
   @Column({
     name: 'employeeId',
     type: 'varchar',

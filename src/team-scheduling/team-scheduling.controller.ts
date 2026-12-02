@@ -2,15 +2,18 @@
 import {
   Controller,
   Get,
+  Post,
   Param,
   ParseIntPipe,
   Query,
   Req,
+  Body,
   UseGuards,
 } from '@nestjs/common';
 
 import { TeamSchedulingService } from './team-scheduling.service.js';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard.js';
+import { BulkSaveTeamScheduleDto } from './dto/bulk-save-team-schedule.dto.js';
 
 @Controller('team-scheduling')
 @UseGuards(JwtAuthGuard)
@@ -19,16 +22,13 @@ export class TeamSchedulingController {
     private readonly teamSchedulingService: TeamSchedulingService,
   ) {}
 
-  // GET /team-scheduling/projects
   @Get('projects')
   async getManagerProjects(@Req() req: any) {
     return this.teamSchedulingService.getManagerProjects(
-      Number(req.user.sub),
-      Number(req.user.campusId),
+      req.user,
     );
   }
 
-  // GET /team-scheduling/projects/:projectId/employees
   @Get('projects/:projectId/employees')
   async getProjectEmployees(
     @Req() req: any,
@@ -36,14 +36,12 @@ export class TeamSchedulingController {
     @Query('search') search?: string,
   ) {
     return this.teamSchedulingService.getProjectEmployees(
-      Number(req.user.sub),
-      Number(req.user.campusId),
+      req.user,
       projectId,
       search,
     );
   }
 
-  // GET /team-scheduling/projects/:projectId/week?startDate=YYYY-MM-DD
   @Get('projects/:projectId/week')
   async getProjectWeek(
     @Req() req: any,
@@ -51,10 +49,35 @@ export class TeamSchedulingController {
     @Query('startDate') startDate: string,
   ) {
     return this.teamSchedulingService.getProjectWeek(
-      Number(req.user.sub),
-      Number(req.user.campusId),
+      req.user,
       projectId,
       startDate,
+    );
+  }
+
+
+  @Get('projects/:projectId/shift-options')
+  async getProjectShiftOptions(
+    @Req() req: any,
+    @Param('projectId', ParseIntPipe) projectId: number,
+  ) {
+    return this.teamSchedulingService.getProjectShiftOptions(
+      req.user,
+      projectId,
+    );
+  }
+
+
+  @Post('projects/:projectId/bulk-save')
+  async bulkSaveProjectWeek(
+    @Req() req: any,
+    @Param('projectId', ParseIntPipe) projectId: number,
+    @Body() dto: BulkSaveTeamScheduleDto,
+  ) {
+    return this.teamSchedulingService.bulkSaveProjectWeek(
+      req.user,
+      projectId,
+      dto,
     );
   }
 }
