@@ -1,4 +1,5 @@
 
+
 import {
   Controller,
   Get,
@@ -9,11 +10,40 @@ import {
   Req,
   Body,
   UseGuards,
+  BadRequestException,
 } from '@nestjs/common';
 
 import { TeamSchedulingService } from './team-scheduling.service.js';
+
+// Type-only import: required when a decorated parameter uses an
+// imported interface (isolatedModules / emitDecoratorMetadata).
+import type {
+  TeamEmployeeQuery,
+  TeamWeekQuery,
+} from './team-scheduling.service.js';
+
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard.js';
+
 import { BulkSaveTeamScheduleDto } from './dto/bulk-save-team-schedule.dto.js';
+import { BulkAssignTeamScheduleDto } from './dto/bulk-assign-team-schedule.dto.js';
+
+// =========================================================
+// AUTHENTICATED REQUEST TYPE
+// =========================================================
+
+interface TeamSchedulingPrincipal {
+  sub: number;
+  campusId: number;
+  accountType?: string;
+}
+
+interface TeamSchedulingRequest {
+  user: TeamSchedulingPrincipal;
+}
+
+// =========================================================
+// TEAM SCHEDULING CONTROLLER
+// =========================================================
 
 @Controller('team-scheduling')
 @UseGuards(JwtAuthGuard)
@@ -22,44 +52,84 @@ export class TeamSchedulingController {
     private readonly teamSchedulingService: TeamSchedulingService,
   ) {}
 
+  // =======================================================
+  // GET MANAGER PROJECTS
+  // GET /team-scheduling/projects
+  // =======================================================
+
   @Get('projects')
-  async getManagerProjects(@Req() req: any) {
+  async getManagerProjects(
+    @Req() req: TeamSchedulingRequest,
+  ) {
     return this.teamSchedulingService.getManagerProjects(
       req.user,
     );
   }
 
+  // =======================================================
+  // GET PROJECT EMPLOYEES (PAGINATED + FILTERED)
+  // GET /team-scheduling/projects/:projectId/employees
+  //     ?limit=20&offset=0&name=&employeeCode=&search=
+  // =======================================================
+
   @Get('projects/:projectId/employees')
   async getProjectEmployees(
-    @Req() req: any,
-    @Param('projectId', ParseIntPipe) projectId: number,
-    @Query('search') search?: string,
+    @Req() req: TeamSchedulingRequest,
+
+    @Param('projectId', ParseIntPipe)
+    projectId: number,
+
+    @Query()
+    query: TeamEmployeeQuery,
   ) {
     return this.teamSchedulingService.getProjectEmployees(
       req.user,
       projectId,
-      search,
+      query,
     );
   }
+
+  // =======================================================
+  // GET PROJECT WEEK (PAGINATED + FILTERED + SUMMARY)
+  // GET /team-scheduling/projects/:projectId/week
+  //     ?startDate=YYYY-MM-DD&limit=20&offset=0
+  //     &name=&employeeCode=&days=MON,TUE,WED,THU,FRI
+  // =======================================================
 
   @Get('projects/:projectId/week')
   async getProjectWeek(
-    @Req() req: any,
-    @Param('projectId', ParseIntPipe) projectId: number,
-    @Query('startDate') startDate: string,
+    @Req() req: TeamSchedulingRequest,
+
+    @Param('projectId', ParseIntPipe)
+    projectId: number,
+
+    @Query()
+    query: TeamWeekQuery,
   ) {
+    if (!query.startDate?.trim()) {
+      throw new BadRequestException(
+        'startDate query parameter is required',
+      );
+    }
+
     return this.teamSchedulingService.getProjectWeek(
       req.user,
       projectId,
-      startDate,
+      query,
     );
   }
 
+  // =======================================================
+  // GET PROJECT SHIFT OPTIONS
+  // GET /team-scheduling/projects/:projectId/shift-options
+  // =======================================================
 
   @Get('projects/:projectId/shift-options')
   async getProjectShiftOptions(
-    @Req() req: any,
-    @Param('projectId', ParseIntPipe) projectId: number,
+    @Req() req: TeamSchedulingRequest,
+
+    @Param('projectId', ParseIntPipe)
+    projectId: number,
   ) {
     return this.teamSchedulingService.getProjectShiftOptions(
       req.user,
@@ -68,11 +138,42 @@ export class TeamSchedulingController {
   }
 
 
+
+    // =======================================================
+  // IMMEDIATE BULK ASSIGNMENT (DRAG AND DROP)
+  // POST /team-scheduling/projects/:projectId/assignments/bulk
+  // =======================================================
+
+  @Post('projects/:projectId/assignments/bulk')
+  async bulkAssignTeamSchedule(
+    @Req() req: TeamSchedulingRequest,
+
+    @Param('projectId', ParseIntPipe)
+    projectId: number,
+
+    @Body()
+    dto: BulkAssignTeamScheduleDto,
+  ) {
+    return this.teamSchedulingService.bulkAssignTeamSchedule(
+      req.user,
+      projectId,
+      dto,
+    );
+  }
+  // =======================================================
+  // BULK SAVE PROJECT WEEK
+  // POST /team-scheduling/projects/:projectId/bulk-save
+  // =======================================================
+
   @Post('projects/:projectId/bulk-save')
   async bulkSaveProjectWeek(
-    @Req() req: any,
-    @Param('projectId', ParseIntPipe) projectId: number,
-    @Body() dto: BulkSaveTeamScheduleDto,
+    @Req() req: TeamSchedulingRequest,
+
+    @Param('projectId', ParseIntPipe)
+    projectId: number,
+
+    @Body()
+    dto: BulkSaveTeamScheduleDto,
   ) {
     return this.teamSchedulingService.bulkSaveProjectWeek(
       req.user,
