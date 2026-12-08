@@ -15,6 +15,9 @@ import { Holiday } from '../holiday/entities/holiday.entity/holiday.entity.js';
 import { RolePermission } from '../role-permission/entities/role-permission.entity.js';
 import { Permission } from '../permission/entities/permission.entity.js';
 
+import { Project } from '../team-scheduling/entities/project.entity.js';
+import { ProjectEmployeeMapping } from '../team-scheduling/entities/project-employee-mapping.entity.js';
+
 import { ScheduleViewerService } from './schedule-viewer.service.js';
 import { ScheduleViewerController } from './schedule-viewer.controller.js';
 
@@ -23,10 +26,10 @@ import { ScheduleViewerController } from './schedule-viewer.controller.js';
     TypeOrmModule.forFeature([
       EmployeeSchedule,
       PairShiftMapping,
-
-    
       Employee,
       Shift,
+      Project,
+      ProjectEmployeeMapping,
       Campus,
       User,
       Schedule,

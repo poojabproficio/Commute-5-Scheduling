@@ -56,11 +56,36 @@ export class Shift extends BaseAuditEntity {
   shiftDirection!: ShiftDirection;
 
   @Column({
-    name: 'cab_time',
+    name: 'login_time',
     type: 'varchar',
     length: 5,
+    nullable: true,
   })
-  cabTime!: string;
+  loginTime!: string | null;
+
+  @Column({
+    name: 'reporting_time',
+    type: 'varchar',
+    length: 5,
+    nullable: true,
+  })
+  reportingTime!: string | null;
+
+  @Column({
+    name: 'logout_time',
+    type: 'varchar',
+    length: 5,
+    nullable: true,
+  })
+  logoutTime!: string | null;
+
+  @Column({
+    name: 'departure_time',
+    type: 'varchar',
+    length: 5,
+    nullable: true,
+  })
+  departureTime!: string | null;
 
   @Column({
     name: 'cancellation_cutoff_mins',

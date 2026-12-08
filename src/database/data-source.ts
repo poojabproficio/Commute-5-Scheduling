@@ -35,6 +35,9 @@ const dataSource = new DataSource({
   synchronize: false,
   logging: true,
 
+  // Run all pending migrations in one transaction.
+  migrationsTransactionMode: 'all',
+
   options: {
     encrypt: false,
     trustServerCertificate: true,
@@ -43,7 +46,8 @@ const dataSource = new DataSource({
   // Scheduling owns its own migration history.
   migrationsTableName: 'scheduling_migrations',
 
-  // We will use explicit SQL migrations initially.
+  // Entities are managed by the application modules.
+  // This data source is used for migrations.
   entities: [],
 
   migrations: [

@@ -25,6 +25,10 @@ import { Schedule } from '../scheduling/entities/scheduling.entity.js';
 
 import { Holiday } from '../holiday/entities/holiday.entity/holiday.entity.js';
 
+import { Project } from '../team-scheduling/entities/project.entity.js';
+
+import { ProjectEmployeeMapping } from '../team-scheduling/entities/project-employee-mapping.entity.js';
+
 import { CreateShiftPairDto } from './dto/create-shift-pair.dto.js';
 import { UpdateShiftPairDto } from './dto/update-shift-pair.dto.js';
 
@@ -35,6 +39,7 @@ import {
 } from './entities/employee-schedule.entity.js';
 
 import { PairShiftMapping } from './entities/pair-shift-mapping.entity.js';
+
 import { CreateEmployeeScheduleDto } from './dto/create-employee-schedule.dto.js';
 import { UpdateEmployeeScheduleDto } from './dto/update-employee-schedule.dto.js';
 
@@ -58,16 +63,15 @@ export class ScheduleViewerService {
 
     @InjectRepository(Holiday)
     private readonly holidayRepository: Repository<Holiday>,
+
+    @InjectRepository(ProjectEmployeeMapping)
+    private readonly projectEmployeeMappingRepository: Repository<ProjectEmployeeMapping>,
   ) {}
 
   // ==========================================
   // COMMON DATE VALIDATION HELPERS
   // ==========================================
 
-  /**
-   * Returns today's date using the campus operating
-   * timezone (India).
-   */
   private getTodayDate(): string {
     const parts = new Intl.DateTimeFormat('en-CA', {
       timeZone: 'Asia/Kolkata',
@@ -83,9 +87,6 @@ export class ScheduleViewerService {
     return `${year}-${month}-${day}`;
   }
 
-  /**
-   * Strictly validates YYYY-MM-DD.
-   */
   private validateDateFormat(date: string): void {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
       throw new BadRequestException(
@@ -105,12 +106,6 @@ export class ScheduleViewerService {
     }
   }
 
-  /**
-   * Validates:
-   * 1. Campus working day configuration.
-   * 2. Maximum advance scheduling days.
-   * 3. Campus holidays that block scheduling.
-   */
   private async validateDutyDate(
     campusId: number,
     loginDate: string,
@@ -129,8 +124,6 @@ export class ScheduleViewerService {
         'Scheduling policy not found for this campus.',
       );
     }
-
-    // 1. WORKING DAY VALIDATION
 
     const date = new Date(`${loginDate}T00:00:00.000Z`);
     const dayOfWeek = date.getUTCDay();
@@ -161,8 +154,6 @@ export class ScheduleViewerService {
       );
     }
 
-    // 2. MAXIMUM ADVANCE DAYS VALIDATION
-
     const today = this.getTodayDate();
 
     const maximumDate = new Date(`${today}T00:00:00.000Z`);
@@ -181,8 +172,6 @@ export class ScheduleViewerService {
       );
     }
 
-    // 3. HOLIDAY VALIDATION
-
     if (policy.blockHolidays) {
       const holiday = await this.holidayRepository.findOne({
         where: {
@@ -199,6 +188,82 @@ export class ScheduleViewerService {
         );
       }
     }
+  }
+
+  // ==========================================
+  // PROJECT ASSIGNMENT
+  // ==========================================
+
+  /**
+   * Resolves the project for an employee using active
+   * ProjectEmployeeMapping records.
+   *
+   * MANAGER and SPOC mappings to the same project count
+   * as one distinct project.
+   *
+   * No Employee.projectId fallback is used.
+   */
+  private async resolveEmployeeProject(
+    employeeId: number,
+    campusId: number,
+    requestedProjectId?: number | null,
+    existingProjectId?: number | null,
+  ): Promise<Project> {
+    const mappings = await this.projectEmployeeMappingRepository.find({
+      where: {
+        employee: { id: employeeId },
+        campus: { id: campusId },
+        deleted_at: IsNull(),
+      },
+      relations: {
+        project: true,
+      },
+    });
+
+    const distinctProjects = new Map<number, Project>();
+
+    for (const mapping of mappings) {
+      if (mapping.project) {
+        distinctProjects.set(
+          mapping.project.id,
+          mapping.project,
+        );
+      }
+    }
+
+    if (distinctProjects.size === 0) {
+      throw new BadRequestException(
+        'This employee has no active project mapping in the selected campus. Assign the employee to a project before scheduling.',
+      );
+    }
+
+    let selectedProjectId: number;
+
+    if (requestedProjectId !== undefined && requestedProjectId !== null) {
+      selectedProjectId = requestedProjectId;
+    } else if (
+      existingProjectId !== undefined &&
+      existingProjectId !== null &&
+      distinctProjects.has(existingProjectId)
+    ) {
+      selectedProjectId = existingProjectId;
+    } else if (distinctProjects.size === 1) {
+      selectedProjectId = [...distinctProjects.keys()][0];
+    } else {
+      throw new BadRequestException(
+        'This employee is assigned to multiple projects. Please select a project before saving the schedule.',
+      );
+    }
+
+    const selectedProject = distinctProjects.get(selectedProjectId);
+
+    if (!selectedProject) {
+      throw new BadRequestException(
+        'The selected project is not an active project mapping for this employee in the selected campus.',
+      );
+    }
+
+    return selectedProject;
   }
 
   // ==========================================
@@ -228,19 +293,19 @@ export class ScheduleViewerService {
         deleted_at: IsNull(),
       },
       order: {
-        cabTime: 'ASC',
+        loginTime: 'ASC',
       },
     });
 
     const schedules = await this.employeeScheduleRepository.find({
       where: {
-        employee: {
-          campus: { id: campusId },
-        },
-        loginDate: Between(startDate, endDate),
+        campus: { id: campusId },
+        scheduleDate: Between(startDate, endDate),
         deleted_at: IsNull(),
       },
       relations: {
+        campus: true,
+        project: true,
         employee: true,
         loginShift: true,
         logoutShift: true,
@@ -248,7 +313,7 @@ export class ScheduleViewerService {
         logoutUpdatedBy: true,
       },
       order: {
-        loginDate: 'ASC',
+        scheduleDate: 'ASC',
       },
     });
 
@@ -301,8 +366,6 @@ export class ScheduleViewerService {
   ) {
     const campusId = user.campusId;
 
-    // 1. Validate employee belongs to this campus.
-
     const employee = await this.employeeRepository.findOne({
       where: {
         id: employeeId,
@@ -317,8 +380,6 @@ export class ScheduleViewerService {
       );
     }
 
-    // 2. Get campus scheduling policy.
-
     const policy = await this.scheduleRepository.findOne({
       where: {
         campusId,
@@ -332,8 +393,6 @@ export class ScheduleViewerService {
       );
     }
 
-    // 3. Fetch active campus LOGIN and LOGOUT shifts.
-
     const [loginShifts, logoutShifts] = await Promise.all([
       this.shiftRepository.find({
         where: {
@@ -342,7 +401,7 @@ export class ScheduleViewerService {
           deleted_at: IsNull(),
         },
         order: {
-          cabTime: 'ASC',
+          loginTime: 'ASC',
         },
       }),
 
@@ -353,15 +412,10 @@ export class ScheduleViewerService {
           deleted_at: IsNull(),
         },
         order: {
-          cabTime: 'ASC',
+          logoutTime: 'ASC',
         },
       }),
     ]);
-
-    // ==========================================
-    // INDEPENDENT LOGIN & LOGOUT ON
-    // Return ALL active campus LOGIN and LOGOUT shifts.
-    // ==========================================
 
     if (policy.interlockLoginLogout) {
       if (loginShiftId !== undefined) {
@@ -382,11 +436,6 @@ export class ScheduleViewerService {
         logoutShifts,
       };
     }
-
-    // ==========================================
-    // INDEPENDENT LOGIN & LOGOUT OFF
-    // Use campus-wide LOGIN -> LOGOUT mappings.
-    // ==========================================
 
     const mappings = await this.pairShiftMappingRepository.find({
       where: {
@@ -466,7 +515,7 @@ export class ScheduleViewerService {
       },
       order: {
         shift: {
-          cabTime: 'ASC',
+          loginTime: 'ASC',
         },
       },
     });
@@ -477,8 +526,6 @@ export class ScheduleViewerService {
     dto: CreateShiftPairDto,
   ) {
     const campusId = user.campusId;
-
-    // 1. Validate LOGIN shift belongs to this campus.
 
     const loginShift = await this.shiftRepository.findOne({
       where: {
@@ -494,8 +541,6 @@ export class ScheduleViewerService {
       );
     }
 
-    // 2. Validate LOGOUT shift belongs to this campus.
-
     const logoutShift = await this.shiftRepository.findOne({
       where: {
         id: dto.pairedShiftId,
@@ -510,8 +555,6 @@ export class ScheduleViewerService {
       );
     }
 
-    // 3. Validate shift directions.
-
     if (loginShift.shiftDirection !== ShiftDirection.LOGIN) {
       throw new BadRequestException(
         'The selected shift must be a LOGIN shift.',
@@ -523,8 +566,6 @@ export class ScheduleViewerService {
         'The paired shift must be a LOGOUT shift.',
       );
     }
-
-    // 4. Prevent duplicate LOGIN mappings within this campus.
 
     const existingMapping =
       await this.pairShiftMappingRepository.findOne({
@@ -540,8 +581,6 @@ export class ScheduleViewerService {
         'A shift pairing already exists for this campus and login shift.',
       );
     }
-
-    // 5. Create campus-wide mapping.
 
     const mapping = this.pairShiftMappingRepository.create({
       campus: { id: campusId },
@@ -565,111 +604,104 @@ export class ScheduleViewerService {
     });
   }
 
- 
-async updateShiftPair(
-  user: { sub: number; campusId: number },
-  mappingId: number,
-  dto: UpdateShiftPairDto,
-) {
-  const campusId = user.campusId;
+  async updateShiftPair(
+    user: { sub: number; campusId: number },
+    mappingId: number,
+    dto: UpdateShiftPairDto,
+  ) {
+    const campusId = user.campusId;
 
-  // 1. Find existing campus-wide mapping.
-  const mapping = await this.pairShiftMappingRepository.findOne({
-    where: {
-      id: mappingId,
-      campus: { id: campusId },
-      deleted_at: IsNull(),
-    },
-    relations: {
-      campus: true,
-      shift: true,
-      pairedShift: true,
-    },
-  });
-
-  if (!mapping) {
-    throw new NotFoundException(
-      'Shift pairing not found in the selected campus.',
-    );
-  }
-
-  // 2. Validate new LOGIN shift.
-  const loginShift = await this.shiftRepository.findOne({
-    where: {
-      id: dto.shiftId,
-      campus: { id: campusId },
-      deleted_at: IsNull(),
-    },
-  });
-
-  if (!loginShift) {
-    throw new NotFoundException(
-      'Login shift not found in the selected campus.',
-    );
-  }
-
-  if (loginShift.shiftDirection !== ShiftDirection.LOGIN) {
-    throw new BadRequestException(
-      'The selected shift must be a LOGIN shift.',
-    );
-  }
-
-  // 3. Validate new LOGOUT shift.
-  const logoutShift = await this.shiftRepository.findOne({
-    where: {
-      id: dto.pairedShiftId,
-      campus: { id: campusId },
-      deleted_at: IsNull(),
-    },
-  });
-
-  if (!logoutShift) {
-    throw new NotFoundException(
-      'Logout shift not found in the selected campus.',
-    );
-  }
-
-  if (logoutShift.shiftDirection !== ShiftDirection.LOGOUT) {
-    throw new BadRequestException(
-      'The paired shift must be a LOGOUT shift.',
-    );
-  }
-
-  // 4. Prevent duplicate active LOGIN mappings.
-  const existingMapping =
-    await this.pairShiftMappingRepository.findOne({
+    const mapping = await this.pairShiftMappingRepository.findOne({
       where: {
+        id: mappingId,
         campus: { id: campusId },
-        shift: { id: loginShift.id },
+        deleted_at: IsNull(),
+      },
+      relations: {
+        campus: true,
+        shift: true,
+        pairedShift: true,
+      },
+    });
+
+    if (!mapping) {
+      throw new NotFoundException(
+        'Shift pairing not found in the selected campus.',
+      );
+    }
+
+    const loginShift = await this.shiftRepository.findOne({
+      where: {
+        id: dto.shiftId,
+        campus: { id: campusId },
         deleted_at: IsNull(),
       },
     });
 
-  if (existingMapping && existingMapping.id !== mappingId) {
-    throw new ConflictException(
-      'A shift pairing already exists for this campus and login shift.',
-    );
+    if (!loginShift) {
+      throw new NotFoundException(
+        'Login shift not found in the selected campus.',
+      );
+    }
+
+    if (loginShift.shiftDirection !== ShiftDirection.LOGIN) {
+      throw new BadRequestException(
+        'The selected shift must be a LOGIN shift.',
+      );
+    }
+
+    const logoutShift = await this.shiftRepository.findOne({
+      where: {
+        id: dto.pairedShiftId,
+        campus: { id: campusId },
+        deleted_at: IsNull(),
+      },
+    });
+
+    if (!logoutShift) {
+      throw new NotFoundException(
+        'Logout shift not found in the selected campus.',
+      );
+    }
+
+    if (logoutShift.shiftDirection !== ShiftDirection.LOGOUT) {
+      throw new BadRequestException(
+        'The paired shift must be a LOGOUT shift.',
+      );
+    }
+
+    const existingMapping =
+      await this.pairShiftMappingRepository.findOne({
+        where: {
+          campus: { id: campusId },
+          shift: { id: loginShift.id },
+          deleted_at: IsNull(),
+        },
+      });
+
+    if (existingMapping && existingMapping.id !== mappingId) {
+      throw new ConflictException(
+        'A shift pairing already exists for this campus and login shift.',
+      );
+    }
+
+    mapping.shift = loginShift;
+    mapping.pairedShift = logoutShift;
+    mapping.updated_by = String(user.sub);
+
+    await this.pairShiftMappingRepository.save(mapping);
+
+    return this.pairShiftMappingRepository.findOne({
+      where: {
+        id: mapping.id,
+      },
+      relations: {
+        campus: true,
+        shift: true,
+        pairedShift: true,
+      },
+    });
   }
-
-  // 5. Update BOTH LOGIN and LOGOUT shifts.
-  mapping.shift = loginShift;
-  mapping.pairedShift = logoutShift;
-  mapping.updated_by = String(user.sub);
-
-  await this.pairShiftMappingRepository.save(mapping);
-
-  // 6. Return updated mapping.
-  return this.pairShiftMappingRepository.findOne({
-    where: {
-      id: mapping.id,
-    },
-    relations: {
-      campus: true,
-      shift: true,
-      pairedShift: true,
-    },
-  });
-}
 
   async deleteShiftPair(
     user: { sub: number; campusId: number },
@@ -717,13 +749,25 @@ async updateShiftPair(
       return loginDate;
     }
 
-    const loginTime = loginShift.cabTime;
-    const logoutTime = logoutShift.cabTime;
+    const loginTime = loginShift.loginTime;
+    const logoutTime = logoutShift.logoutTime;
 
-    const toMinutes = (time: string): number => {
+    if (!loginTime) {
+      throw new BadRequestException(
+        'The selected login shift does not have a login time configured.',
+      );
+    }
+
+    if (!logoutTime) {
+      throw new BadRequestException(
+        'The selected logout shift does not have a logout time configured.',
+      );
+    }
+
+    const toMinutes = (time: string, label: string): number => {
       if (!/^\d{2}:\d{2}$/.test(time)) {
         throw new BadRequestException(
-          'Invalid shift cab time.',
+          `Invalid ${label}. Expected HH:mm format.`,
         );
       }
 
@@ -731,19 +775,19 @@ async updateShiftPair(
 
       if (hours > 23 || minutes > 59) {
         throw new BadRequestException(
-          'Invalid shift cab time.',
+          `Invalid ${label}. Expected a valid time.`,
         );
       }
 
       return hours * 60 + minutes;
     };
 
-    const loginMinutes = toMinutes(loginTime);
-    const logoutMinutes = toMinutes(logoutTime);
+    const loginMinutes = toMinutes(loginTime, 'login time');
+    const logoutMinutes = toMinutes(logoutTime, 'logout time');
 
     if (loginMinutes === logoutMinutes) {
       throw new BadRequestException(
-        'Login and logout shifts cannot have the same cab time.',
+        'Login and logout shifts cannot have the same time.',
       );
     }
 
@@ -763,47 +807,64 @@ async updateShiftPair(
   // ==========================================
 
   private async validateDutyShifts(
-    _employeeId: number,
     campusId: number,
     loginShiftId: number | null,
     logoutShiftId: number | null,
   ) {
-    if (!loginShiftId && !logoutShiftId) {
-      throw new BadRequestException(
-        'At least one login or logout shift is required.',
+    const policy = await this.scheduleRepository.findOne({
+      where: {
+        campusId,
+        deleted_at: IsNull(),
+      },
+    });
+
+    if (!policy) {
+      throw new NotFoundException(
+        'Scheduling policy not found for this campus.',
       );
     }
 
-    let loginShift: Shift | null = null;
-    let logoutShift: Shift | null = null;
-
-    // Validate LOGIN shift directly against SHIFT table.
-
-    if (loginShiftId) {
-      loginShift = await this.shiftRepository.findOne({
-        where: {
-          id: loginShiftId,
-          campus: { id: campusId },
-          deleted_at: IsNull(),
-        },
-      });
-
-      if (!loginShift) {
-        throw new NotFoundException(
-          'Login shift not found in the selected campus.',
-        );
-      }
-
-      if (loginShift.shiftDirection !== ShiftDirection.LOGIN) {
-        throw new BadRequestException(
-          'Selected shift must be a LOGIN shift.',
-        );
-      }
+    // A LOGIN shift is mandatory in both modes.
+    if (!loginShiftId) {
+      throw new BadRequestException(
+        'A login shift is required.',
+      );
     }
 
-    // Validate LOGOUT shift directly against SHIFT table.
+    const loginShift = await this.shiftRepository.findOne({
+      where: {
+        id: loginShiftId,
+        campus: { id: campusId },
+        deleted_at: IsNull(),
+      },
+    });
 
-    if (logoutShiftId) {
+    if (!loginShift) {
+      throw new NotFoundException(
+        'Login shift not found in the selected campus.',
+      );
+    }
+
+    if (loginShift.shiftDirection !== ShiftDirection.LOGIN) {
+      throw new BadRequestException(
+        'Selected shift must be a LOGIN shift.',
+      );
+    }
+
+    let logoutShift: Shift | null = null;
+
+    // ==========================================
+    // INDEPENDENT MODE ON
+    // Both shifts must be independently selected.
+    // ==========================================
+
+    if (policy.interlockLoginLogout) {
+      if (!logoutShiftId) {
+        throw new BadRequestException(
+          'A logout shift is required when independent login/logout scheduling is enabled.',
+        );
+      }
+
       logoutShift = await this.shiftRepository.findOne({
         where: {
           id: logoutShiftId,
@@ -823,35 +884,62 @@ async updateShiftPair(
           'Selected shift must be a LOGOUT shift.',
         );
       }
-    }
 
-    // Get campus scheduling policy.
-
-    const policy = await this.scheduleRepository.findOne({
-      where: {
-        campusId,
-        deleted_at: IsNull(),
-      },
-    });
-
-    if (!policy) {
-      throw new NotFoundException(
-        'Scheduling policy not found for this campus.',
-      );
-    }
-
-    // INDEPENDENT LOGIN & LOGOUT ON
-    // Save behaviour preserved.
-
-    if (policy.interlockLoginLogout) {
       return {
         loginShift,
         logoutShift,
       };
     }
 
-    // INDEPENDENT LOGIN & LOGOUT OFF
-    // Pair mappings are used by the options API.
+    // ==========================================
+    // PAIRED MODE OFF
+    // Automatically resolve mapped LOGOUT shift.
+    // ==========================================
+
+    const pairMapping =
+      await this.pairShiftMappingRepository.findOne({
+        where: {
+          campus: { id: campusId },
+          shift: { id: loginShift.id },
+          deleted_at: IsNull(),
+        },
+        relations: {
+          shift: true,
+          pairedShift: true,
+        },
+      });
+
+    if (!pairMapping) {
+      throw new BadRequestException(
+        'No active logout mapping exists for the selected login shift.',
+      );
+    }
+
+    logoutShift = await this.shiftRepository.findOne({
+      where: {
+        id: pairMapping.pairedShift.id,
+        campus: { id: campusId },
+        shiftDirection: ShiftDirection.LOGOUT,
+        deleted_at: IsNull(),
+      },
+    });
+
+    if (!logoutShift) {
+      throw new BadRequestException(
+        'The mapped logout shift is no longer active or valid.',
+      );
+    }
+
+    // If the caller supplied a logout ID, it must match
+    // the campus-configured mapping.
+    if (
+      logoutShiftId !== null &&
+      logoutShiftId !== logoutShift.id
+    ) {
+      throw new BadRequestException(
+        'The selected logout shift does not match the configured login/logout pairing.',
+      );
+    }
 
     return {
       loginShift,
@@ -883,19 +971,15 @@ async updateShiftPair(
       );
     }
 
-    // Validate working day, advance limit and holidays.
-
     await this.validateDutyDate(
       user.campusId,
       dto.loginDate,
     );
 
-    // Check duplicate employee + login date.
-
     const existing = await this.employeeScheduleRepository.findOne({
       where: {
         employee: { id: employee.id },
-        loginDate: dto.loginDate,
+        scheduleDate: dto.loginDate,
         deleted_at: IsNull(),
       },
     });
@@ -906,9 +990,20 @@ async updateShiftPair(
       );
     }
 
+    const requestedProjectId = (
+      dto as CreateEmployeeScheduleDto & {
+        projectId?: number;
+      }
+    ).projectId;
+
+    const project = await this.resolveEmployeeProject(
+      employee.id,
+      user.campusId,
+      requestedProjectId,
+    );
+
     const { loginShift, logoutShift } =
       await this.validateDutyShifts(
-        employee.id,
         user.campusId,
         dto.loginShiftId ?? null,
         dto.logoutShiftId ?? null,
@@ -917,8 +1012,10 @@ async updateShiftPair(
     const now = new Date();
 
     const duty = this.employeeScheduleRepository.create({
+      campus: { id: user.campusId },
+      project,
       employee,
-      loginDate: dto.loginDate,
+      scheduleDate: dto.loginDate,
       loginShift,
       logoutShift,
 
@@ -957,6 +1054,8 @@ async updateShiftPair(
         id: saved.id,
       },
       relations: {
+        campus: true,
+        project: true,
         employee: true,
         loginShift: true,
         logoutShift: true,
@@ -975,13 +1074,12 @@ async updateShiftPair(
     const duty = await this.employeeScheduleRepository.findOne({
       where: {
         id: dutyId,
-        employee: {
-          campus: { id: user.campusId },
-        },
+        campus: { id: user.campusId },
         deleted_at: IsNull(),
       },
       relations: {
         employee: true,
+        project: true,
       },
     });
 
@@ -1023,12 +1121,12 @@ async updateShiftPair(
     const duty = await this.employeeScheduleRepository.findOne({
       where: {
         id: dutyId,
-        employee: {
-          campus: { id: user.campusId },
-        },
+        campus: { id: user.campusId },
         deleted_at: IsNull(),
       },
       relations: {
+        campus: true,
+        project: true,
         employee: true,
         loginShift: true,
         logoutShift: true,
@@ -1070,21 +1168,17 @@ async updateShiftPair(
       );
     }
 
-    const loginDate = dto.loginDate ?? duty.loginDate;
-
-    // Validate date policy on every update.
+    const loginDate = dto.loginDate ?? duty.scheduleDate;
 
     await this.validateDutyDate(
       user.campusId,
       loginDate,
     );
 
-    // Check duplicate employee + login date.
-
     const duplicate = await this.employeeScheduleRepository.findOne({
       where: {
         employee: { id: employeeId },
-        loginDate,
+        scheduleDate: loginDate,
         deleted_at: IsNull(),
       },
     });
@@ -1107,16 +1201,32 @@ async updateShiftPair(
 
     const { loginShift, logoutShift } =
       await this.validateDutyShifts(
-        employeeId,
         user.campusId,
         loginShiftId ?? null,
         logoutShiftId ?? null,
       );
 
+    const requestedProjectId = (
+      dto as UpdateEmployeeScheduleDto & {
+        projectId?: number;
+      }
+    ).projectId;
+
+    const employeeChanged = employeeId !== duty.employee.id;
+
+    const project = await this.resolveEmployeeProject(
+      employee.id,
+      user.campusId,
+      requestedProjectId,
+      employeeChanged ? undefined : duty.project.id,
+    );
+
     const now = new Date();
 
+    duty.campus = { id: user.campusId } as EmployeeSchedule['campus'];
+    duty.project = project;
     duty.employee = employee;
-    duty.loginDate = loginDate;
+    duty.scheduleDate = loginDate;
     duty.loginShift = loginShift;
     duty.logoutShift = logoutShift;
 
@@ -1144,6 +1254,7 @@ async updateShiftPair(
 
     if (
       dto.logoutShiftId !== undefined ||
+      dto.loginShiftId !== undefined ||
       dto.loginDate !== undefined
     ) {
       duty.logoutStatus = logoutShift
@@ -1167,6 +1278,8 @@ async updateShiftPair(
         id: duty.id,
       },
       relations: {
+        campus: true,
+        project: true,
         employee: true,
         loginShift: true,
         logoutShift: true,

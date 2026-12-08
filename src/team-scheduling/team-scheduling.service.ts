@@ -1,3 +1,4 @@
+
 import {
   Injectable,
   NotFoundException,
@@ -15,10 +16,10 @@ import {
   In,
   DataSource,
 } from 'typeorm';
+
 import { BulkAssignTeamScheduleDto } from './dto/bulk-assign-team-schedule.dto.js';
 import { UserEmployeeMapping } from './entities/user-employee-mapping.entity.js';
 import { ProjectEmployeeMapping } from './entities/project-employee-mapping.entity.js';
-
 import { ProjectEmployeeMappingType } from './enums/project-employee-mapping-type.enum.js';
 
 import {
@@ -29,14 +30,13 @@ import {
 import { Schedule } from '../scheduling/entities/scheduling.entity.js';
 
 import {
-  TeamSchedule,
-  TeamScheduleDayType,
-} from './entities/team-schedule.entity.js';
+  EmployeeSchedule,
+  ScheduleStatus,
+  ScheduleSource,
+} from '../schedule-viewer/entities/employee-schedule.entity.js';
 
 import { Holiday } from '../holiday/entities/holiday.entity/holiday.entity.js';
-
 import { PairShiftMapping } from '../schedule-viewer/entities/pair-shift-mapping.entity.js';
-
 import { BulkSaveTeamScheduleDto } from './dto/bulk-save-team-schedule.dto.js';
 
 // =============================================================
@@ -56,6 +56,12 @@ interface EmployeeFilters {
 
 interface WeekFilters extends EmployeeFilters {
   days?: string;
+}
+
+export enum TeamScheduleDayType {
+  WORKING = 'WORKING',
+  WEEK_OFF = 'WEEK_OFF',
+  HOLIDAY = 'HOLIDAY',
 }
 
 export interface ProjectEmployee {
@@ -112,8 +118,8 @@ export class TeamSchedulingService {
     @InjectRepository(ProjectEmployeeMapping)
     private readonly projectEmployeeMappingRepository: Repository<ProjectEmployeeMapping>,
 
-    @InjectRepository(TeamSchedule)
-    private readonly teamScheduleRepository: Repository<TeamSchedule>,
+    @InjectRepository(EmployeeSchedule)
+    private readonly employeeScheduleRepository: Repository<EmployeeSchedule>,
 
     @InjectRepository(PairShiftMapping)
     private readonly pairShiftMappingRepository: Repository<PairShiftMapping>,
@@ -304,6 +310,187 @@ export class TeamSchedulingService {
   }
 
   private getEmployeeFilters(
+    query: TeamEmployeeQuery,
+  ): EmployeeFilters {
+    return {
+      search: query.name?.trim() || query.search?.trim(),
+      employeeCode: query.employeeCode?.trim(),
+    };
+  }
+
+  private getScheduleDayType(
+    date: string,
+    schedule: Schedule,
+    holidayMap: Map<string, Holiday>,
+  ): TeamScheduleDayType {
+    const holiday = holidayMap.get(date);
+
+    if (holiday) {
+      return TeamScheduleDayType.HOLIDAY;
+    }
+
+    const weekday = new Date(
+      `${date}T00:00:00.000Z`,
+    ).getUTCDay();
+
+    return this.getWorkingDaySettings(schedule)[weekday]
+      ? TeamScheduleDayType.WORKING
+      : TeamScheduleDayType.WEEK_OFF;
+  }
+
+  private isSchedulingBlocked(
+    dayType: TeamScheduleDayType,
+    schedule: Schedule,
+    holiday?: Holiday,
+  ): boolean {
+    return (
+      dayType === TeamScheduleDayType.WEEK_OFF ||
+      (
+        dayType === TeamScheduleDayType.HOLIDAY &&
+        schedule.blockHolidays &&
+        holiday?.blockScheduling === true
+      )
+    );
+  }
+
+  // =========================================================
+  // LOGOUT DATE
+  // LOGIN uses login_time.
+  // LOGOUT uses logout_time.
+  // =========================================================
+
+  private getLogoutDate(
+    scheduleDate: string,
+    loginShift: Shift | null,
+    logoutShift: Shift | null,
+  ): string | null {
+    if (!loginShift || !logoutShift) {
+      return null;
+    }
+
+    const loginTime = loginShift.loginTime;
+    const logoutTime = logoutShift.logoutTime;
+
+    if (!loginTime || !logoutTime) {
+      throw new BadRequestException(
+        'Login and logout shifts must have their respective times configured.',
+      );
+    }
+
+    if (loginTime === logoutTime) {
+      throw new BadRequestException(
+        'Login and logout times cannot be identical',
+      );
+    }
+
+    return logoutTime < loginTime
+      ? this.addDays(scheduleDate, 1)
+      : scheduleDate;
+  }
+
+  // =========================================================
+  // AUDIT HELPERS
+  // =========================================================
+
+  private getUserAuditRelation(
+    principal: TeamSchedulingPrincipal,
+  ): { id: number } | null {
+    // Employee JWT sub is an employee ID, not a User ID.
+    // Never write it into the User foreign key.
+    if (principal.accountType === 'EMPLOYEE') {
+      return null;
+    }
+
+    return { id: principal.sub };
+  }
+
+  private applyScheduleMetadata(
+    record: EmployeeSchedule,
+    principal: TeamSchedulingPrincipal,
+    loginShift: Shift,
+    logoutShift: Shift,
+  ): void {
+    const now = new Date();
+    const userRelation = this.getUserAuditRelation(principal);
+
+    record.loginShift = loginShift;
+    record.logoutShift = logoutShift;
+
+    record.loginStatus = ScheduleStatus.SCHEDULED;
+    record.logoutStatus = ScheduleStatus.SCHEDULED;
+
+    record.loginSource = ScheduleSource.MANAGER;
+    record.logoutSource = ScheduleSource.MANAGER;
+
+    record.loginUpdatedAt = now;
+    record.logoutUpdatedAt = now;
+
+    record.loginUpdatedBy = userRelation as any;
+    record.logoutUpdatedBy = userRelation as any;
+
+    record.loginOverrideReason = null;
+    record.logoutOverrideReason = null;
+
+    record.updated_by = String(principal.sub);
+  }
+
+  private softDeleteSchedule(
+    record: EmployeeSchedule,
+    principal: TeamSchedulingPrincipal,
+  ): void {
+    record.deleted_at = new Date();
+    record.updated_by = String(principal.sub);
+  }
+
+  // =========================================================
+  // RESOLVE PAIRED LOGOUT
+  // =========================================================
+
+  private async resolvePairedLogout(
+    campusId: number,
+    loginShift: Shift,
+    shiftRepository: Repository<Shift>,
+    pairMappingRepository: Repository<PairShiftMapping>,
+  ): Promise<Shift> {
+    const pairMapping = await pairMappingRepository.findOne({
+      where: {
+        campus: { id: campusId },
+        shift: { id: loginShift.id },
+        deleted_at: IsNull(),
+      },
+      relations: {
+        shift: true,
+        pairedShift: true,
+      },
+    });
+
+    if (!pairMapping) {
+      throw new BadRequestException(
+        `No active logout mapping found for login shift ${loginShift.id}`,
+      );
+    }
+
+    const mappedLogout = await shiftRepository.findOne({
+      where: {
+        id: pairMapping.pairedShift.id,
+        campus: { id: campusId },
+        deleted_at: IsNull(),
+      },
+    });
+
+    if (
+      !mappedLogout ||
+      mappedLogout.shiftDirection !== ShiftDirection.LOGOUT
+    ) {
+      throw new BadRequestException(
+        `The mapped logout shift for login shift ${loginShift.id} is invalid or inactive`,
+      );
+    }
+
+    return mappedLogout;
+  }
+
+  private getEmployeeFiltersForRows(
     query: TeamEmployeeQuery,
   ): EmployeeFilters {
     return {
@@ -604,7 +791,9 @@ export class TeamSchedulingService {
           deleted_at: IsNull(),
         },
         order: {
-          cabTime: 'ASC',
+          shiftDirection: 'ASC',
+          loginTime: 'ASC',
+          logoutTime: 'ASC',
         },
       });
 
@@ -668,12 +857,12 @@ export class TeamSchedulingService {
         loginShift: {
           id: mapping.shift.id,
           shiftName: mapping.shift.shiftName,
-          cabTime: mapping.shift.cabTime,
+          cabTime: mapping.shift.loginTime ?? '',
         },
         logoutShift: {
           id: mapping.pairedShift.id,
           shiftName: mapping.pairedShift.shiftName,
-          cabTime: mapping.pairedShift.cabTime,
+          cabTime: mapping.pairedShift.logoutTime ?? '',
         },
       }));
 
@@ -740,10 +929,6 @@ export class TeamSchedulingService {
 
     const weekEndDate = this.addDays(startDate, 6);
 
-    // IMPORTANT:
-    // Load the complete project population separately.
-    // Search filters must not affect KPIs or shift counts.
-
     const allEmployees = await this.getAllProjectEmployeeRows(
       principal,
       projectId,
@@ -801,7 +986,7 @@ export class TeamSchedulingService {
     );
 
     const savedSchedules = allEmployeeIds.length
-      ? await this.teamScheduleRepository.find({
+      ? await this.employeeScheduleRepository.find({
           where: {
             campus: { id: campusId },
             project: { id: projectId },
@@ -826,19 +1011,13 @@ export class TeamSchedulingService {
 
     const weekdays = this.getWeekdayNames();
 
-    const workingDaySettings = this.getWorkingDaySettings(
-      schedule,
-    );
-
     const buildDays = (employeeId: number): WeekDay[] => {
       return Array.from({ length: 7 }, (_, index) => {
         const date = this.addDays(startDate, index);
 
-        const dateObject = new Date(
+        const weekday = new Date(
           `${date}T00:00:00.000Z`,
-        );
-
-        const weekday = dateObject.getUTCDay();
+        ).getUTCDay();
 
         const holiday = holidayMap.get(date);
 
@@ -846,26 +1025,24 @@ export class TeamSchedulingService {
           `${employeeId}_${date}`,
         );
 
-        const dayType = holiday
-          ? TeamScheduleDayType.HOLIDAY
-          : workingDaySettings[weekday]
-            ? TeamScheduleDayType.WORKING
-            : TeamScheduleDayType.WEEK_OFF;
+        const dayType = this.getScheduleDayType(
+          date,
+          schedule,
+          holidayMap,
+        );
 
-        const isSchedulingBlocked =
-          dayType === TeamScheduleDayType.WEEK_OFF ||
-          (
-            dayType === TeamScheduleDayType.HOLIDAY &&
-            schedule.blockHolidays &&
-            holiday?.blockScheduling === true
-          );
+        const blocked = this.isSchedulingBlocked(
+          dayType,
+          schedule,
+          holiday,
+        );
 
         return {
           date,
           dayName: weekdays[weekday],
           dayType,
           holidayName: holiday?.name ?? null,
-          isSchedulingBlocked,
+          isSchedulingBlocked: blocked,
           isWithinAdvanceLimit:
             date >= today && date <= maxAdvanceDate,
           savedScheduleId: savedSchedule?.id ?? null,
@@ -874,7 +1051,7 @@ export class TeamSchedulingService {
             ? {
                 id: savedSchedule.loginShift.id,
                 shiftName: savedSchedule.loginShift.shiftName ?? '',
-                cabTime: savedSchedule.loginShift.cabTime,
+                cabTime: savedSchedule.loginShift.loginTime ?? '',
               }
             : null,
 
@@ -882,7 +1059,7 @@ export class TeamSchedulingService {
             ? {
                 id: savedSchedule.logoutShift.id,
                 shiftName: savedSchedule.logoutShift.shiftName ?? '',
-                cabTime: savedSchedule.logoutShift.cabTime,
+                cabTime: savedSchedule.logoutShift.logoutTime ?? '',
               }
             : null,
 
@@ -944,7 +1121,7 @@ export class TeamSchedulingService {
 
     // =======================================================
     // SHIFT COUNTS - FULL PROJECT POPULATION
-    // Distinct employees, not employee-day assignments.
+    // Count distinct employees on configured working days.
     // =======================================================
 
     const shiftCountMap = new Map<
@@ -963,21 +1140,25 @@ export class TeamSchedulingService {
         `${record.scheduleDate}T00:00:00.000Z`,
       ).getUTCDay();
 
+      const dayType = this.getScheduleDayType(
+        record.scheduleDate,
+        schedule,
+        holidayMap,
+      );
+
       if (
         !selectedWeekdays.includes(weekday) ||
-        record.dayType !== TeamScheduleDayType.WORKING
+        dayType !== TeamScheduleDayType.WORKING
       ) {
         continue;
       }
 
       const employeeId = record.employee.id;
 
-      const assignedShifts = [
+      for (const shift of [
         record.loginShift,
         record.logoutShift,
-      ];
-
-      for (const shift of assignedShifts) {
+      ]) {
         if (!shift) {
           continue;
         }
@@ -985,10 +1166,15 @@ export class TeamSchedulingService {
         let entry = shiftCountMap.get(shift.id);
 
         if (!entry) {
+          const cabTime =
+            shift.shiftDirection === ShiftDirection.LOGIN
+              ? shift.loginTime ?? ''
+              : shift.logoutTime ?? '';
+
           entry = {
             shiftId: shift.id,
             shiftName: shift.shiftName ?? '',
-            cabTime: shift.cabTime,
+            cabTime,
             shiftDirection: shift.shiftDirection,
             employeeIds: new Set<number>(),
           };
@@ -1054,12 +1240,6 @@ export class TeamSchedulingService {
 
   // =========================================================
   // IMMEDIATE BULK ASSIGNMENT / CLEAR
-  // POST /team-scheduling/projects/:projectId/assignments/bulk
-  //
-  // Interlock ON : login-only, logout-only or both are accepted.
-  //                The side that is not submitted is preserved.
-  // Interlock OFF: login only; the backend resolves and saves the
-  //                mapped logout shift.
   // =========================================================
 
   async bulkAssignTeamSchedule(
@@ -1068,11 +1248,6 @@ export class TeamSchedulingService {
     dto: BulkAssignTeamScheduleDto,
   ) {
     const campusId = principal.campusId;
-    const userId = principal.sub;
-
-    // ---------------------------------------------------------
-    // 1. Validate request.
-    // ---------------------------------------------------------
 
     this.validateDate(dto.date, 'date');
 
@@ -1108,20 +1283,6 @@ export class TeamSchedulingService {
       );
     }
 
-    if (
-      dto.action === 'ASSIGN' &&
-      dto.loginShiftId == null &&
-      dto.logoutShiftId == null
-    ) {
-      throw new BadRequestException(
-        'At least one shift must be provided for assignment',
-      );
-    }
-
-    // ---------------------------------------------------------
-    // 2. Verify manager access and project membership.
-    // ---------------------------------------------------------
-
     const allEmployees = await this.getAllProjectEmployeeRows(
       principal,
       projectId,
@@ -1139,17 +1300,12 @@ export class TeamSchedulingService {
       }
     }
 
-    // ---------------------------------------------------------
-    // 3. Load scheduling configuration.
-    // ---------------------------------------------------------
-
     const schedule = await this.getSchedulingConfiguration(
       campusId,
     );
 
     const today = this.getIndiaDate();
 
-    // Do not allow any modification to a past date.
     if (dto.date < today) {
       throw new BadRequestException(
         `Past schedule date ${dto.date} cannot be modified`,
@@ -1161,36 +1317,30 @@ export class TeamSchedulingService {
       schedule.maxAdvanceDays,
     );
 
-    // ---------------------------------------------------------
-    // 4. Perform the entire batch in one transaction.
-    // ---------------------------------------------------------
-
     return this.dataSource.transaction(async (manager) => {
-      const teamScheduleRepository =
-        manager.getRepository(TeamSchedule);
+      const employeeScheduleRepository =
+        manager.getRepository(EmployeeSchedule);
 
       const shiftRepository = manager.getRepository(Shift);
 
       const pairMappingRepository =
         manager.getRepository(PairShiftMapping);
 
-      const employeeIds = dto.employeeIds;
-
-      // Load existing records for these employees and date.
-      const existingRecords = await teamScheduleRepository.find({
-        where: {
-          employee: { id: In(employeeIds) },
-          scheduleDate: dto.date,
-          deleted_at: IsNull(),
-        },
-        relations: {
-          employee: true,
-          project: true,
-          campus: true,
-          loginShift: true,
-          logoutShift: true,
-        },
-      });
+      const existingRecords =
+        await employeeScheduleRepository.find({
+          where: {
+            employee: { id: In(dto.employeeIds) },
+            scheduleDate: dto.date,
+            deleted_at: IsNull(),
+          },
+          relations: {
+            employee: true,
+            campus: true,
+            project: true,
+            loginShift: true,
+            logoutShift: true,
+          },
+        });
 
       const existingRecordMap = new Map(
         existingRecords.map((record) => [
@@ -1199,7 +1349,6 @@ export class TeamSchedulingService {
         ]),
       );
 
-      // A daily employee record cannot be shared across projects.
       for (const record of existingRecords) {
         if (
           record.project.id !== projectId ||
@@ -1212,15 +1361,13 @@ export class TeamSchedulingService {
       }
 
       // -------------------------------------------------------
-      // 5. CLEAR action.
-      // Preserve the existing row and its dayType.
-      // Do not create a new row just to clear it.
+      // CLEAR: soft-delete existing records.
       // -------------------------------------------------------
 
       if (dto.action === 'CLEAR') {
-        const recordsToClear: TeamSchedule[] = [];
+        const recordsToClear: EmployeeSchedule[] = [];
 
-        for (const employeeId of employeeIds) {
+        for (const employeeId of dto.employeeIds) {
           const existingRecord =
             existingRecordMap.get(employeeId);
 
@@ -1228,17 +1375,12 @@ export class TeamSchedulingService {
             continue;
           }
 
-          existingRecord.loginShift = null;
-          existingRecord.logoutShift = null;
-          existingRecord.logoutDate = null;
-          existingRecord.updated_by = String(userId);
-
-          // Intentionally do not change dayType.
+          this.softDeleteSchedule(existingRecord, principal);
           recordsToClear.push(existingRecord);
         }
 
         const clearedRecords = recordsToClear.length
-          ? await teamScheduleRepository.save(recordsToClear)
+          ? await employeeScheduleRepository.save(recordsToClear)
           : [];
 
         return {
@@ -1246,14 +1388,14 @@ export class TeamSchedulingService {
           action: 'CLEAR',
           projectId,
           date: dto.date,
-          employeesSubmitted: employeeIds.length,
+          employeesSubmitted: dto.employeeIds.length,
           employeesUpdated: clearedRecords.length,
           dailyRecordsSaved: clearedRecords.length,
         };
       }
 
       // -------------------------------------------------------
-      // 6. Validate scheduling date for ASSIGN action.
+      // ASSIGN validation.
       // -------------------------------------------------------
 
       if (dto.date > maxAdvanceDate) {
@@ -1266,10 +1408,7 @@ export class TeamSchedulingService {
         `${dto.date}T00:00:00.000Z`,
       ).getUTCDay();
 
-      const workingDaySettings =
-        this.getWorkingDaySettings(schedule);
-
-      if (!workingDaySettings[weekday]) {
+      if (!this.getWorkingDaySettings(schedule)[weekday]) {
         throw new BadRequestException(
           `Scheduling is not allowed on ${dto.date} because it is a weekly off`,
         );
@@ -1296,198 +1435,143 @@ export class TeamSchedulingService {
       }
 
       // -------------------------------------------------------
-      // 7. Load and validate the submitted shifts.
+      // Interlocking rules.
       // -------------------------------------------------------
 
-      const requestedShiftIds = [
-        dto.loginShiftId,
-        dto.logoutShiftId,
-      ].filter(
-        (id): id is number =>
-          typeof id === 'number' &&
-          Number.isInteger(id) &&
-          id > 0,
-      );
-
-      const submittedShifts = requestedShiftIds.length
-        ? await shiftRepository.find({
-            where: {
-              id: In(requestedShiftIds),
-              campus: { id: campusId },
-              deleted_at: IsNull(),
-            },
-          })
-        : [];
-
-      const shiftMap = new Map(
-        submittedShifts.map((shift) => [shift.id, shift]),
-      );
-
-      // Shifts being SET by this request.
-      // Null means "leave that side as it is".
-      let newLogin: Shift | null = null;
-      let newLogout: Shift | null = null;
-
-      // -------------------------------------------------------
-      // 8. Apply interlocking rules.
-      // -------------------------------------------------------
+      let loginShift: Shift | null = null;
+      let logoutShift: Shift | null = null;
 
       if (schedule.interlockLoginLogout) {
-        // Independent mode: login-only, logout-only or both.
-        if (dto.loginShiftId != null) {
-          newLogin = shiftMap.get(dto.loginShiftId) ?? null;
-
-          if (
-            !newLogin ||
-            newLogin.shiftDirection !== ShiftDirection.LOGIN
-          ) {
-            throw new BadRequestException(
-              `Invalid LOGIN shift ${dto.loginShiftId}`,
-            );
-          }
-        }
-
-        if (dto.logoutShiftId != null) {
-          newLogout = shiftMap.get(dto.logoutShiftId) ?? null;
-
-          if (
-            !newLogout ||
-            newLogout.shiftDirection !== ShiftDirection.LOGOUT
-          ) {
-            throw new BadRequestException(
-              `Invalid LOGOUT shift ${dto.logoutShiftId}`,
-            );
-          }
-        }
-      } else {
-        // Paired mode: client supplies LOGIN only.
         if (
           dto.loginShiftId == null ||
-          dto.logoutShiftId != null
+          dto.logoutShiftId == null
         ) {
           throw new BadRequestException(
-            'When independent login/logout is disabled, provide only a login shift. The mapped logout shift is resolved by the backend',
+            'Both login and logout shifts are required when independent login/logout is enabled',
           );
         }
 
-        newLogin = shiftMap.get(dto.loginShiftId) ?? null;
+        const shifts = await shiftRepository.find({
+          where: {
+            id: In([
+              dto.loginShiftId,
+              dto.logoutShiftId,
+            ]),
+            campus: { id: campusId },
+            deleted_at: IsNull(),
+          },
+        });
+
+        const shiftMap = new Map(
+          shifts.map((shift) => [shift.id, shift]),
+        );
+
+        loginShift = shiftMap.get(dto.loginShiftId) ?? null;
+        logoutShift = shiftMap.get(dto.logoutShiftId) ?? null;
 
         if (
-          !newLogin ||
-          newLogin.shiftDirection !== ShiftDirection.LOGIN
+          !loginShift ||
+          loginShift.shiftDirection !== ShiftDirection.LOGIN
         ) {
           throw new BadRequestException(
             `Invalid LOGIN shift ${dto.loginShiftId}`,
           );
         }
 
-        const pairMapping =
-          await pairMappingRepository.findOne({
-            where: {
-              campus: { id: campusId },
-              shift: { id: newLogin.id },
-              deleted_at: IsNull(),
-            },
-            relations: {
-              shift: true,
-              pairedShift: true,
-            },
-          });
-
-        if (!pairMapping) {
+        if (
+          !logoutShift ||
+          logoutShift.shiftDirection !== ShiftDirection.LOGOUT
+        ) {
           throw new BadRequestException(
-            `No active logout mapping found for login shift ${newLogin.id}`,
+            `Invalid LOGOUT shift ${dto.logoutShiftId}`,
+          );
+        }
+      } else {
+        if (
+          dto.loginShiftId == null ||
+          dto.logoutShiftId != null
+        ) {
+          throw new BadRequestException(
+            'When independent login/logout is disabled, provide only a login shift. The mapped logout is resolved automatically',
           );
         }
 
-        const mappedLogout = await shiftRepository.findOne({
+        loginShift = await shiftRepository.findOne({
           where: {
-            id: pairMapping.pairedShift.id,
+            id: dto.loginShiftId,
             campus: { id: campusId },
             deleted_at: IsNull(),
           },
         });
 
         if (
-          !mappedLogout ||
-          mappedLogout.shiftDirection !== ShiftDirection.LOGOUT
+          !loginShift ||
+          loginShift.shiftDirection !== ShiftDirection.LOGIN
         ) {
           throw new BadRequestException(
-            `The mapped logout shift for login shift ${newLogin.id} is invalid or inactive`,
+            `Invalid LOGIN shift ${dto.loginShiftId}`,
           );
         }
 
-        newLogout = mappedLogout;
+        logoutShift = await this.resolvePairedLogout(
+          campusId,
+          loginShift,
+          shiftRepository,
+          pairMappingRepository,
+        );
       }
 
-      // -------------------------------------------------------
-      // 9. Prepare one daily record per employee.
-      // The submitted side replaces the old value; the other side
-      // is preserved from the existing record (Interlock ON).
-      // -------------------------------------------------------
-
-      const recordsToSave: TeamSchedule[] = [];
-
-      for (const employeeId of employeeIds) {
-        const existingRecord =
-          existingRecordMap.get(employeeId);
-
-        const finalLogin =
-          newLogin ?? existingRecord?.loginShift ?? null;
-
-        const finalLogout =
-          newLogout ?? existingRecord?.logoutShift ?? null;
-
-        if (
-          finalLogin &&
-          finalLogout &&
-          finalLogin.cabTime === finalLogout.cabTime
-        ) {
-          throw new BadRequestException(
-            `Login and logout times cannot be identical (employee ${employeeId})`,
-          );
-        }
-
-        // logoutDate only exists when both shifts exist.
-        const logoutDate =
-          finalLogin && finalLogout
-            ? finalLogout.cabTime < finalLogin.cabTime
-              ? this.addDays(dto.date, 1)
-              : dto.date
-            : null;
-
-        if (existingRecord) {
-          existingRecord.dayType = TeamScheduleDayType.WORKING;
-          existingRecord.loginShift = finalLogin;
-          existingRecord.logoutShift = finalLogout;
-          existingRecord.logoutDate = logoutDate;
-          existingRecord.updated_by = String(userId);
-
-          recordsToSave.push(existingRecord);
-        } else {
-          recordsToSave.push(
-            teamScheduleRepository.create({
-              campus: { id: campusId } as any,
-              project: { id: projectId } as any,
-              employee: { id: employeeId } as any,
-              scheduleDate: dto.date,
-              dayType: TeamScheduleDayType.WORKING,
-              loginShift: finalLogin,
-              logoutShift: finalLogout,
-              logoutDate,
-              created_by: String(userId),
-            }),
-          );
-        }
+      if (!loginShift || !logoutShift) {
+        throw new BadRequestException(
+          'Both shifts must be resolved before saving',
+        );
       }
 
+      const logoutDate = this.getLogoutDate(
+        dto.date,
+        loginShift,
+        logoutShift,
+      );
+
       // -------------------------------------------------------
-      // 10. Save all employees atomically.
-      // Any error rolls back the entire batch.
+      // Prepare one shared record per employee.
       // -------------------------------------------------------
+
+      const recordsToSave: EmployeeSchedule[] = [];
+
+      for (const employeeId of dto.employeeIds) {
+        let record = existingRecordMap.get(employeeId);
+
+        if (!record) {
+          record = employeeScheduleRepository.create({
+            campus: { id: campusId } as any,
+            project: { id: projectId } as any,
+            employee: { id: employeeId } as any,
+            scheduleDate: dto.date,
+            created_by: String(principal.sub),
+          });
+        }
+
+        record.campus = { id: campusId } as any;
+        record.project = { id: projectId } as any;
+        record.employee = { id: employeeId } as any;
+        record.scheduleDate = dto.date;
+        record.logoutDate = logoutDate;
+
+        record.deleted_at = undefined;
+
+        this.applyScheduleMetadata(
+          record,
+          principal,
+          loginShift,
+          logoutShift,
+        );
+
+        recordsToSave.push(record);
+      }
 
       const savedRecords =
-        await teamScheduleRepository.save(recordsToSave);
+        await employeeScheduleRepository.save(recordsToSave);
 
       return {
         message: 'Assignments saved successfully',
@@ -1495,12 +1579,11 @@ export class TeamSchedulingService {
         projectId,
         date: dto.date,
         interlockLoginLogout: schedule.interlockLoginLogout,
-        employeesSubmitted: employeeIds.length,
+        employeesSubmitted: dto.employeeIds.length,
         employeesSaved: savedRecords.length,
-        loginShiftId: newLogin?.id ?? null,
-        logoutShiftId: newLogout?.id ?? null,
-        // Differs per employee in partial saves, so not returned as one value.
-        logoutDate: null,
+        loginShiftId: loginShift.id,
+        logoutShiftId: logoutShift.id,
+        logoutDate,
       };
     });
   }
@@ -1515,11 +1598,6 @@ export class TeamSchedulingService {
     dto: BulkSaveTeamScheduleDto,
   ) {
     const campusId = principal.campusId;
-    const userId = principal.sub;
-
-    // ---------------------------------------------------------
-    // 1. Validate week start date.
-    // ---------------------------------------------------------
 
     this.validateMonday(
       dto.weekStartDate,
@@ -1536,10 +1614,6 @@ export class TeamSchedulingService {
         'At least one employee must be provided',
       );
     }
-
-    // ---------------------------------------------------------
-    // 2. Verify manager access and project membership.
-    // ---------------------------------------------------------
 
     const allEmployees = await this.getAllProjectEmployeeRows(
       principal,
@@ -1601,10 +1675,6 @@ export class TeamSchedulingService {
       }
     }
 
-    // ---------------------------------------------------------
-    // 3. Get scheduling configuration and date limits.
-    // ---------------------------------------------------------
-
     const schedule = await this.getSchedulingConfiguration(
       campusId,
     );
@@ -1615,14 +1685,6 @@ export class TeamSchedulingService {
       today,
       schedule.maxAdvanceDays,
     );
-
-    const workingDaySettings = this.getWorkingDaySettings(
-      schedule,
-    );
-
-    // ---------------------------------------------------------
-    // 4. Load holidays.
-    // ---------------------------------------------------------
 
     const holidays = await this.holidayRepository.find({
       where: {
@@ -1635,10 +1697,6 @@ export class TeamSchedulingService {
     const holidayMap = new Map(
       holidays.map((holiday) => [holiday.date, holiday]),
     );
-
-    // ---------------------------------------------------------
-    // 5. Collect submitted shift IDs.
-    // ---------------------------------------------------------
 
     const requestedShiftIds = Array.from(
       new Set(
@@ -1656,40 +1714,37 @@ export class TeamSchedulingService {
         id > 0,
     );
 
-    // ---------------------------------------------------------
-    // 6. Execute save inside one transaction.
-    // ---------------------------------------------------------
-
     return this.dataSource.transaction(async (manager) => {
       const shiftRepository = manager.getRepository(Shift);
 
       const pairMappingRepository =
         manager.getRepository(PairShiftMapping);
 
-      const teamScheduleRepository =
-        manager.getRepository(TeamSchedule);
+      const employeeScheduleRepository =
+        manager.getRepository(EmployeeSchedule);
 
       const employeeIds = dto.employees.map(
         (employee) => employee.employeeId,
       );
 
-      const existingRecords = await teamScheduleRepository.find({
-        where: {
-          employee: { id: In(employeeIds) },
-          scheduleDate: Between(
-            dto.weekStartDate,
-            weekEndDate,
-          ),
-          deleted_at: IsNull(),
-        },
-        relations: {
-          employee: true,
-          project: true,
-          campus: true,
-          loginShift: true,
-          logoutShift: true,
-        },
-      });
+      const existingRecords =
+        await employeeScheduleRepository.find({
+          where: {
+            employee: { id: In(employeeIds) },
+            scheduleDate: Between(
+              dto.weekStartDate,
+              weekEndDate,
+            ),
+            deleted_at: IsNull(),
+          },
+          relations: {
+            employee: true,
+            project: true,
+            campus: true,
+            loginShift: true,
+            logoutShift: true,
+          },
+        });
 
       const existingRecordMap = new Map(
         existingRecords.map((record) => [
@@ -1697,8 +1752,6 @@ export class TeamSchedulingService {
           record,
         ]),
       );
-
-      // Load active campus shifts supplied by the client.
 
       const shifts = requestedShiftIds.length
         ? await shiftRepository.find({
@@ -1714,10 +1767,7 @@ export class TeamSchedulingService {
         shifts.map((shift) => [shift.id, shift]),
       );
 
-      // -------------------------------------------------------
-      // 7. Load campus-wide Login -> Logout mappings.
-      // -------------------------------------------------------
-
+      // Load login/logout pairs for paired mode.
       const loginShiftIds = Array.from(
         new Set(
           dto.employees.flatMap((employee) =>
@@ -1733,7 +1783,7 @@ export class TeamSchedulingService {
         ),
       );
 
-      let pairMappingMap = new Map<
+      const pairMappingMap = new Map<
         number,
         PairShiftMapping
       >();
@@ -1754,55 +1804,53 @@ export class TeamSchedulingService {
           },
         });
 
-        pairMappingMap = new Map(
-          pairMappings.map((mapping) => [
-            mapping.shift.id,
-            mapping,
-          ]),
-        );
+        for (const mapping of pairMappings) {
+          pairMappingMap.set(mapping.shift.id, mapping);
 
-        const pairedShiftIds = Array.from(
-          new Set(
-            pairMappings.map(
-              (mapping) => mapping.pairedShift.id,
-            ),
-          ),
-        );
-
-        if (pairedShiftIds.length) {
-          const pairedShifts = await shiftRepository.find({
+          const pairedShift = await shiftRepository.findOne({
             where: {
-              id: In(pairedShiftIds),
+              id: mapping.pairedShift.id,
               campus: { id: campusId },
               deleted_at: IsNull(),
             },
           });
 
-          for (const shift of pairedShifts) {
-            shiftMap.set(shift.id, shift);
+          if (
+            pairedShift &&
+            pairedShift.shiftDirection === ShiftDirection.LOGOUT
+          ) {
+            shiftMap.set(pairedShift.id, pairedShift);
           }
         }
       }
 
-      // -------------------------------------------------------
-      // 8. Validate and prepare all seven daily records.
-      // -------------------------------------------------------
-
-      const finalRecords: TeamSchedule[] = [];
+      const recordsToSave: EmployeeSchedule[] = [];
+      const recordsToDelete: EmployeeSchedule[] = [];
 
       let skippedPastRecords = 0;
-
       const savedEmployeeIds = new Set<number>();
 
       for (const employee of dto.employees) {
         for (const day of employee.days) {
           const loginShiftId = day.loginShiftId ?? null;
-
           let logoutShiftId = day.logoutShiftId ?? null;
 
-          const existingRecord = existingRecordMap.get(
-            `${employee.employeeId}_${day.date}`,
-          );
+          const key =
+            `${employee.employeeId}_${day.date}`;
+
+          const existingRecord = existingRecordMap.get(key);
+
+          if (
+            existingRecord &&
+            (
+              existingRecord.project.id !== projectId ||
+              existingRecord.campus.id !== campusId
+            )
+          ) {
+            throw new ConflictException(
+              `Employee ${employee.employeeId} already has a schedule for ${day.date} under another project`,
+            );
+          }
 
           // ---------------------------------------------------
           // Past-date protection.
@@ -1823,27 +1871,10 @@ export class TeamSchedulingService {
               continue;
             }
 
-            if (
-              existingRecord.project.id !== projectId ||
-              existingRecord.campus.id !== campusId
-            ) {
-              throw new ConflictException(
-                `Employee ${employee.employeeId} already has a schedule for ${day.date} under another project`,
-              );
-            }
-
-            const existingLoginId =
-              existingRecord.loginShift?.id ?? null;
-
-            const existingLogoutId =
-              existingRecord.logoutShift?.id ?? null;
-
-            const unchanged = schedule.interlockLoginLogout
-              ? (
-                  existingLoginId === loginShiftId &&
-                  existingLogoutId === logoutShiftId
-                )
-              : existingLoginId === loginShiftId;
+            const unchanged = (
+              (existingRecord.loginShift?.id ?? null) === loginShiftId &&
+              (existingRecord.logoutShift?.id ?? null) === logoutShiftId
+            );
 
             if (!unchanged) {
               throw new BadRequestException(
@@ -1856,230 +1887,205 @@ export class TeamSchedulingService {
           }
 
           // ---------------------------------------------------
-          // Determine day type.
+          // Empty day: do not create an empty row.
           // ---------------------------------------------------
 
-          const dateObject = new Date(
-            `${day.date}T00:00:00.000Z`,
-          );
-
-          const weekday = dateObject.getUTCDay();
-
-          const holiday = holidayMap.get(day.date);
-
-          const dayType = holiday
-            ? TeamScheduleDayType.HOLIDAY
-            : workingDaySettings[weekday]
-              ? TeamScheduleDayType.WORKING
-              : TeamScheduleDayType.WEEK_OFF;
-
-          const isBlockedHoliday =
-            dayType === TeamScheduleDayType.HOLIDAY &&
-            schedule.blockHolidays &&
-            holiday?.blockScheduling === true;
-
-          const isOutsideAdvanceLimit =
-            day.date > maxAdvanceDate;
-
-          const hasAnyShift =
+          const hasAnySubmittedShift =
             loginShiftId !== null ||
             logoutShiftId !== null;
 
+          if (!hasAnySubmittedShift) {
+            if (existingRecord) {
+              this.softDeleteSchedule(
+                existingRecord,
+                principal,
+              );
+
+              recordsToDelete.push(existingRecord);
+            }
+
+            continue;
+          }
+
+          // ---------------------------------------------------
+          // Validate date restrictions.
+          // ---------------------------------------------------
+
+          const dayType = this.getScheduleDayType(
+            day.date,
+            schedule,
+            holidayMap,
+          );
+
+          const holiday = holidayMap.get(day.date);
+
+          const blocked = this.isSchedulingBlocked(
+            dayType,
+            schedule,
+            holiday,
+          );
+
           if (
-            hasAnyShift &&
-            (
-              dayType === TeamScheduleDayType.WEEK_OFF ||
-              isBlockedHoliday ||
-              isOutsideAdvanceLimit
-            )
+            blocked ||
+            day.date > maxAdvanceDate
           ) {
             throw new BadRequestException(
               `Shifts cannot be assigned on ${day.date} because scheduling is blocked for this date`,
             );
           }
 
+          // ---------------------------------------------------
+          // Validate login shift.
+          // ---------------------------------------------------
+
           let loginShift: Shift | null = null;
           let logoutShift: Shift | null = null;
-          let logoutDate: string | null = null;
-
-          // ---------------------------------------------------
-          // Validate Login shift.
-          // ---------------------------------------------------
 
           if (loginShiftId !== null) {
             loginShift = shiftMap.get(loginShiftId) ?? null;
 
-            if (!loginShift) {
-              throw new BadRequestException(
-                `Invalid or inactive login shift ${loginShiftId} for campus ${campusId}`,
-              );
-            }
-
             if (
+              !loginShift ||
               loginShift.shiftDirection !== ShiftDirection.LOGIN
             ) {
               throw new BadRequestException(
-                `Shift ${loginShiftId} must be a LOGIN shift`,
+                `Invalid or inactive LOGIN shift ${loginShiftId} for campus ${campusId}`,
               );
             }
           }
 
           // ---------------------------------------------------
-          // INTERLOCKING OFF
-          // Login is selected; Logout is resolved automatically.
+          // PAIRED MODE: login required, logout auto-resolved.
           // ---------------------------------------------------
 
           if (!schedule.interlockLoginLogout) {
-            if (loginShiftId !== null) {
-              const pairMapping = pairMappingMap.get(
-                loginShiftId,
-              );
-
-              if (!pairMapping) {
-                throw new BadRequestException(
-                  `No logout shift mapping found for login shift ${loginShiftId}`,
-                );
-              }
-
-              const mappedLogoutId =
-                pairMapping.pairedShift.id;
-
-              // If frontend submits an OUT shift, it must
-              // match the actual campus mapping.
-
-              if (
-                logoutShiftId !== null &&
-                logoutShiftId !== mappedLogoutId
-              ) {
-                throw new BadRequestException(
-                  `Logout shift does not match the mapped logout shift for login shift ${loginShiftId}`,
-                );
-              }
-
-              logoutShiftId = mappedLogoutId;
-
-              logoutShift =
-                shiftMap.get(logoutShiftId) ?? null;
-
-              if (
-                !logoutShift ||
-                logoutShift.shiftDirection !==
-                  ShiftDirection.LOGOUT
-              ) {
-                throw new BadRequestException(
-                  `Invalid paired logout shift for login shift ${loginShiftId}`,
-                );
-              }
-            } else if (logoutShiftId !== null) {
+            if (loginShiftId === null) {
               throw new BadRequestException(
-                'A logout shift cannot be selected without a login shift when independent login/logout is disabled',
+                `A logout shift cannot be selected without a login shift on ${day.date}`,
+              );
+            }
+
+            const pairMapping = pairMappingMap.get(
+              loginShiftId,
+            );
+
+            if (!pairMapping) {
+              throw new BadRequestException(
+                `No logout shift mapping found for login shift ${loginShiftId}`,
+              );
+            }
+
+            const mappedLogoutId =
+              pairMapping.pairedShift.id;
+
+            if (
+              logoutShiftId !== null &&
+              logoutShiftId !== mappedLogoutId
+            ) {
+              throw new BadRequestException(
+                `Logout shift does not match the mapped logout shift for login shift ${loginShiftId}`,
+              );
+            }
+
+            logoutShiftId = mappedLogoutId;
+            logoutShift = shiftMap.get(mappedLogoutId) ?? null;
+
+            if (
+              !logoutShift ||
+              logoutShift.shiftDirection !== ShiftDirection.LOGOUT
+            ) {
+              throw new BadRequestException(
+                `Invalid paired logout shift for login shift ${loginShiftId}`,
               );
             }
           } else {
             // -------------------------------------------------
-            // INTERLOCKING ON
-            // Both Login and Logout must be selected together.
-            // Both may be empty for an unassigned day.
+            // INDEPENDENT MODE: both shifts are mandatory.
             // -------------------------------------------------
 
-            const hasLogin = loginShiftId !== null;
-            const hasLogout = logoutShiftId !== null;
-
-            if (hasLogin !== hasLogout) {
+            if (
+              loginShiftId === null ||
+              logoutShiftId === null
+            ) {
               throw new BadRequestException(
-                `Both login and logout shifts must be selected together on ${day.date} when independent login/logout is enabled`,
+                `Both login and logout shifts must be selected on ${day.date} when independent login/logout is enabled`,
               );
             }
 
-            if (logoutShiftId !== null) {
-              logoutShift =
-                shiftMap.get(logoutShiftId) ?? null;
+            logoutShift = shiftMap.get(logoutShiftId) ?? null;
 
-              if (!logoutShift) {
-                throw new BadRequestException(
-                  `Invalid or inactive logout shift ${logoutShiftId} for campus ${campusId}`,
-                );
-              }
-
-              if (
-                logoutShift.shiftDirection !==
-                  ShiftDirection.LOGOUT
-              ) {
-                throw new BadRequestException(
-                  `Shift ${logoutShiftId} must be a LOGOUT shift`,
-                );
-              }
+            if (
+              !logoutShift ||
+              logoutShift.shiftDirection !== ShiftDirection.LOGOUT
+            ) {
+              throw new BadRequestException(
+                `Invalid or inactive LOGOUT shift ${logoutShiftId} for campus ${campusId}`,
+              );
             }
           }
 
-          // ---------------------------------------------------
-          // Validate Login/Logout time combination.
-          // ---------------------------------------------------
-
-          if (loginShift && logoutShift) {
-            if (
-              loginShift.cabTime === logoutShift.cabTime
-            ) {
-              throw new BadRequestException(
-                `Login and logout times cannot be identical on ${day.date}`,
-              );
-            }
-
-            logoutDate =
-              logoutShift.cabTime < loginShift.cabTime
-                ? this.addDays(day.date, 1)
-                : day.date;
-          }
-
-          // ---------------------------------------------------
-          // Update existing record or create a new record.
-          // ---------------------------------------------------
-
-          if (existingRecord) {
-            if (
-              existingRecord.project.id !== projectId ||
-              existingRecord.campus.id !== campusId
-            ) {
-              throw new ConflictException(
-                `Employee ${employee.employeeId} already has a schedule for ${day.date} under another project`,
-              );
-            }
-
-            existingRecord.dayType = dayType;
-            existingRecord.loginShift = loginShift;
-            existingRecord.logoutShift = logoutShift;
-            existingRecord.logoutDate = logoutDate;
-            existingRecord.updated_by = String(userId);
-
-            finalRecords.push(existingRecord);
-          } else {
-            finalRecords.push(
-              teamScheduleRepository.create({
-                campus: { id: campusId } as any,
-                project: { id: projectId } as any,
-                employee: {
-                  id: employee.employeeId,
-                } as any,
-                scheduleDate: day.date,
-                dayType,
-                loginShift,
-                logoutShift,
-                logoutDate,
-                created_by: String(userId),
-              }),
+          if (!loginShift || !logoutShift) {
+            throw new BadRequestException(
+              `Both shifts must be resolved for ${day.date}`,
             );
           }
 
+          const logoutDate = this.getLogoutDate(
+            day.date,
+            loginShift,
+            logoutShift,
+          );
+
+          // ---------------------------------------------------
+          // Update or create shared EmployeeSchedule record.
+          // ---------------------------------------------------
+
+          let record = existingRecord;
+
+          if (!record) {
+            record = employeeScheduleRepository.create({
+              campus: { id: campusId } as any,
+              project: { id: projectId } as any,
+              employee: {
+                id: employee.employeeId,
+              } as any,
+              scheduleDate: day.date,
+              created_by: String(principal.sub),
+            });
+          }
+
+          record.campus = { id: campusId } as any;
+          record.project = { id: projectId } as any;
+          record.employee = {
+            id: employee.employeeId,
+          } as any;
+
+          record.scheduleDate = day.date;
+          record.logoutDate = logoutDate;
+          record.deleted_at = undefined;
+
+          this.applyScheduleMetadata(
+            record,
+            principal,
+            loginShift,
+            logoutShift,
+          );
+
+          recordsToSave.push(record);
           savedEmployeeIds.add(employee.employeeId);
         }
       }
 
       // -------------------------------------------------------
-      // 9. Save all records atomically.
+      // Save all updates and soft-deletes in one transaction.
       // -------------------------------------------------------
 
-      const savedRecords = finalRecords.length
-        ? await teamScheduleRepository.save(finalRecords)
+      if (recordsToDelete.length) {
+        await employeeScheduleRepository.save(recordsToDelete);
+      }
+
+      const savedRecords = recordsToSave.length
+        ? await employeeScheduleRepository.save(recordsToSave)
         : [];
 
       return {
