@@ -16,7 +16,13 @@ export class Employee extends BaseAuditEntity {
   })
   @JoinColumn({ name: 'campus_id' })
   campus!: Campus;
-
+@Column({
+  name: 'email',
+  type: 'varchar',
+  length: 100,
+  nullable: true,
+})
+email!: string | null;
   @Column({
     name: 'employeeName',
     type: 'varchar',
@@ -31,4 +37,5 @@ tokenVersion!: number;
     length: 50,
   })
   employeeId!: string;
+
 }

@@ -5,7 +5,7 @@ import { TypeOrmModule } from '@nestjs/typeorm';
 import { Campus } from '../campus/entities/campus.entity.js';
 import { Employee } from '../Employee/entities/employee.entity.js';
 import { Shift } from '../Shift/entities/shift.entity.js';
-
+import { User } from '../user/entities/user.entity.js';
 import { Project } from './entities/project.entity.js';
 import { ProjectEmployeeMapping } from './entities/project-employee-mapping.entity.js';
 import { UserEmployeeMapping } from './entities/user-employee-mapping.entity.js';
@@ -31,6 +31,7 @@ import { TeamSchedulingController } from './team-scheduling.controller.js';
       EmployeeSchedule,
       Schedule,
       Holiday,
+        User,
       PairShiftMapping,
     ]),
   ],

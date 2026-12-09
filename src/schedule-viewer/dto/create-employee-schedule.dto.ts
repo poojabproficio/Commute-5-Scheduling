@@ -1,9 +1,10 @@
+
 import { Type } from 'class-transformer';
 import {
   IsInt,
   IsDateString,
-  IsOptional,
   Min,
+  IsOptional,
 } from 'class-validator';
 
 export class CreateEmployeeScheduleDto {
@@ -15,11 +16,10 @@ export class CreateEmployeeScheduleDto {
   @IsDateString()
   loginDate!: string;
 
-  @IsOptional()
   @Type(() => Number)
   @IsInt()
   @Min(1)
-  loginShiftId?: number | null;
+  loginShiftId!: number;
 
   @IsOptional()
   @Type(() => Number)

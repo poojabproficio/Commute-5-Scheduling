@@ -12,34 +12,22 @@ import {
   Repository,
   Between,
   IsNull,
+  And,
+  MoreThanOrEqual,
+  LessThan,
 } from 'typeorm';
 
 import { Employee } from '../Employee/entities/employee.entity.js';
-
-import {
-  Shift,
-  ShiftDirection,
-} from '../Shift/entities/shift.entity.js';
-
+import { Shift, ShiftDirection } from '../Shift/entities/shift.entity.js';
 import { Schedule } from '../scheduling/entities/scheduling.entity.js';
-
 import { Holiday } from '../holiday/entities/holiday.entity/holiday.entity.js';
-
 import { Project } from '../team-scheduling/entities/project.entity.js';
-
 import { ProjectEmployeeMapping } from '../team-scheduling/entities/project-employee-mapping.entity.js';
 
 import { CreateShiftPairDto } from './dto/create-shift-pair.dto.js';
 import { UpdateShiftPairDto } from './dto/update-shift-pair.dto.js';
-
-import {
-  EmployeeSchedule,
-  ScheduleStatus,
-  ScheduleSource,
-} from './entities/employee-schedule.entity.js';
-
+import { EmployeeSchedule } from './entities/employee-schedule.entity.js';
 import { PairShiftMapping } from './entities/pair-shift-mapping.entity.js';
-
 import { CreateEmployeeScheduleDto } from './dto/create-employee-schedule.dto.js';
 import { UpdateEmployeeScheduleDto } from './dto/update-employee-schedule.dto.js';
 
@@ -68,9 +56,9 @@ export class ScheduleViewerService {
     private readonly projectEmployeeMappingRepository: Repository<ProjectEmployeeMapping>,
   ) {}
 
-  // ==========================================
-  // COMMON DATE VALIDATION HELPERS
-  // ==========================================
+  // =====================================================
+  // COMMON DATE AND TIME HELPERS
+  // =====================================================
 
   private getTodayDate(): string {
     const parts = new Intl.DateTimeFormat('en-CA', {
@@ -90,7 +78,7 @@ export class ScheduleViewerService {
   private validateDateFormat(date: string): void {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
       throw new BadRequestException(
-        'loginDate must be in YYYY-MM-DD format.',
+        'Date must be in YYYY-MM-DD format.',
       );
     }
 
@@ -101,10 +89,216 @@ export class ScheduleViewerService {
       parsedDate.toISOString().slice(0, 10) !== date
     ) {
       throw new BadRequestException(
-        'loginDate is not a valid calendar date.',
+        'Date is not a valid calendar date.',
       );
     }
   }
+
+  private normalizeTime(
+    time: string | null | undefined,
+    label: string,
+  ): string {
+    if (!time) {
+      throw new BadRequestException(
+        `The selected ${label} does not have a time configured.`,
+      );
+    }
+
+    const match = /^(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(time);
+
+    if (!match) {
+      throw new BadRequestException(
+        `Invalid ${label}. Expected HH:mm or HH:mm:ss format.`,
+      );
+    }
+
+    const hours = Number(match[1]);
+    const minutes = Number(match[2]);
+    const seconds = Number(match[3] ?? 0);
+
+    if (hours > 23 || minutes > 59 || seconds > 59) {
+      throw new BadRequestException(
+        `Invalid ${label}. Please provide a valid time.`,
+      );
+    }
+
+    return `${match[1]}:${match[2]}:${String(seconds).padStart(2, '0')}`;
+  }
+
+  private timeToMinutes(time: string): number {
+    const normalized = this.normalizeTime(time, 'shift time');
+    const [hours, minutes] = normalized.split(':').map(Number);
+
+    return hours * 60 + minutes;
+  }
+
+  private createShiftDateTime(
+    date: string,
+    time: string | null | undefined,
+  ): Date {
+    this.validateDateFormat(date);
+
+    const normalizedTime = this.normalizeTime(time, 'shift time');
+
+    const [year, month, day] = date.split('-').map(Number);
+    const [hours, minutes, seconds] = normalizedTime
+      .split(':')
+      .map(Number);
+
+    return new Date(
+      Date.UTC(
+        year,
+        month - 1,
+        day,
+        hours,
+        minutes,
+        seconds,
+      ),
+    );
+  }
+
+  private getDateFromShiftDateTime(value: Date): string {
+    const date = new Date(value);
+
+    const year = date.getUTCFullYear();
+    const month = String(date.getUTCMonth() + 1).padStart(2, '0');
+    const day = String(date.getUTCDate()).padStart(2, '0');
+
+    return `${year}-${month}-${day}`;
+  }
+
+  // =====================================================
+  // AUDIT HELPER
+  // =====================================================
+
+  /**
+   * Returns the authenticated employee code.
+   *
+   * All employee_schedule audit fields store employee codes:
+   * created_by
+   * login_updated_by
+   * logout_updated_by
+   */
+  private async getActorEmployeeCode(
+    user: { sub: number; campusId: number },
+  ): Promise<string> {
+    const employee = await this.employeeRepository.findOne({
+      where: {
+        id: user.sub,
+        campus: { id: user.campusId },
+        deleted_at: IsNull(),
+      },
+    });
+
+    if (!employee) {
+      throw new BadRequestException(
+        'Unable to identify the authenticated employee for audit information.',
+      );
+    }
+
+    if (!employee.employeeId) {
+      throw new BadRequestException(
+        'The authenticated employee does not have an employee code.',
+      );
+    }
+
+    return employee.employeeId;
+  }
+
+  private getLogoutShiftDate(
+    loginDate: string,
+    loginShift: Shift,
+    logoutShift: Shift | null,
+  ): string | null {
+    if (!logoutShift) {
+      return null;
+    }
+
+    const loginTime = this.normalizeTime(
+      loginShift.loginTime,
+      'login shift time',
+    );
+
+    const logoutTime = this.normalizeTime(
+      logoutShift.logoutTime,
+      'logout shift time',
+    );
+
+    const loginMinutes = this.timeToMinutes(loginTime);
+    const logoutMinutes = this.timeToMinutes(logoutTime);
+
+    if (loginMinutes === logoutMinutes) {
+      throw new BadRequestException(
+        'Login and logout shifts cannot have the same time.',
+      );
+    }
+
+    if (logoutMinutes < loginMinutes) {
+      const date = new Date(`${loginDate}T00:00:00.000Z`);
+      date.setUTCDate(date.getUTCDate() + 1);
+
+      return date.toISOString().slice(0, 10);
+    }
+
+    return loginDate;
+  }
+
+  private createLogoutDateTime(
+    loginDate: string,
+    loginShift: Shift,
+    logoutShift: Shift | null,
+  ): Date | null {
+    if (!logoutShift) {
+      return null;
+    }
+
+    const logoutDate = this.getLogoutShiftDate(
+      loginDate,
+      loginShift,
+      logoutShift,
+    );
+
+    if (!logoutDate) {
+      return null;
+    }
+
+    return this.createShiftDateTime(
+      logoutDate,
+      logoutShift.logoutTime,
+    );
+  }
+
+  private getDateTimeRange(startDate: string, endDate: string) {
+    this.validateDateFormat(startDate);
+    this.validateDateFormat(endDate);
+
+    if (startDate > endDate) {
+      throw new BadRequestException(
+        'Start date cannot be later than end date.',
+      );
+    }
+
+    const startDateTime = this.createShiftDateTime(
+      startDate,
+      '00:00:00',
+    );
+
+    const endExclusive = this.createShiftDateTime(
+      endDate,
+      '00:00:00',
+    );
+
+    endExclusive.setUTCDate(endExclusive.getUTCDate() + 1);
+
+    return {
+      startDateTime,
+      endExclusive,
+    };
+  }
+
+  // =====================================================
+  // DATE VALIDATION
+  // =====================================================
 
   private async validateDutyDate(
     campusId: number,
@@ -155,7 +349,6 @@ export class ScheduleViewerService {
     }
 
     const today = this.getTodayDate();
-
     const maximumDate = new Date(`${today}T00:00:00.000Z`);
 
     maximumDate.setUTCDate(
@@ -190,19 +383,10 @@ export class ScheduleViewerService {
     }
   }
 
-  // ==========================================
+  // =====================================================
   // PROJECT ASSIGNMENT
-  // ==========================================
+  // =====================================================
 
-  /**
-   * Resolves the project for an employee using active
-   * ProjectEmployeeMapping records.
-   *
-   * MANAGER and SPOC mappings to the same project count
-   * as one distinct project.
-   *
-   * No Employee.projectId fallback is used.
-   */
   private async resolveEmployeeProject(
     employeeId: number,
     campusId: number,
@@ -224,10 +408,7 @@ export class ScheduleViewerService {
 
     for (const mapping of mappings) {
       if (mapping.project) {
-        distinctProjects.set(
-          mapping.project.id,
-          mapping.project,
-        );
+        distinctProjects.set(mapping.project.id, mapping.project);
       }
     }
 
@@ -239,7 +420,10 @@ export class ScheduleViewerService {
 
     let selectedProjectId: number;
 
-    if (requestedProjectId !== undefined && requestedProjectId !== null) {
+    if (
+      requestedProjectId !== undefined &&
+      requestedProjectId !== null
+    ) {
       selectedProjectId = requestedProjectId;
     } else if (
       existingProjectId !== undefined &&
@@ -266,9 +450,9 @@ export class ScheduleViewerService {
     return selectedProject;
   }
 
-  // ==========================================
+  // =====================================================
   // SCHEDULE VIEWER
-  // ==========================================
+  // =====================================================
 
   async getViewerData(
     user: { campusId: number },
@@ -276,6 +460,9 @@ export class ScheduleViewerService {
     endDate: string,
   ) {
     const campusId = user.campusId;
+
+    const { startDateTime, endExclusive } =
+      this.getDateTimeRange(startDate, endDate);
 
     const employees = await this.employeeRepository.find({
       where: {
@@ -300,8 +487,11 @@ export class ScheduleViewerService {
     const schedules = await this.employeeScheduleRepository.find({
       where: {
         campus: { id: campusId },
-        scheduleDate: Between(startDate, endDate),
-        deleted_at: IsNull(),
+        loginShiftDatetime: And(
+          MoreThanOrEqual(startDateTime),
+          LessThan(endExclusive),
+        ),
+        deletedAt: IsNull(),
       },
       relations: {
         campus: true,
@@ -309,11 +499,9 @@ export class ScheduleViewerService {
         employee: true,
         loginShift: true,
         logoutShift: true,
-        loginUpdatedBy: true,
-        logoutUpdatedBy: true,
       },
       order: {
-        scheduleDate: 'ASC',
+        loginShiftDatetime: 'ASC',
       },
     });
 
@@ -355,9 +543,9 @@ export class ScheduleViewerService {
     };
   }
 
-  // ==========================================
+  // =====================================================
   // EMPLOYEE SHIFT OPTIONS
-  // ==========================================
+  // =====================================================
 
   async getEmployeeShiftOptions(
     user: { campusId: number },
@@ -440,42 +628,59 @@ export class ScheduleViewerService {
     const mappings = await this.pairShiftMappingRepository.find({
       where: {
         campus: { id: campusId },
-        deleted_at: IsNull(),
-      },
-      relations: {
-        shift: true,
-        pairedShift: true,
+        deletedAt: IsNull(),
       },
     });
 
-    const activeLoginIds = new Set(
-      loginShifts.map((shift) => shift.id),
-    );
+    const validPairs: {
+      loginShiftId: number;
+      logoutShiftId: number;
+    }[] = [];
 
-    const activeLogoutIds = new Set(
-      logoutShifts.map((shift) => shift.id),
-    );
+    for (const mapping of mappings) {
+      const mappedLoginTime = this.normalizeTime(
+        mapping.loginShiftTime,
+        'mapped login time',
+      );
 
-    const validMappings = mappings.filter(
-      (mapping) =>
-        activeLoginIds.has(mapping.shift.id) &&
-        activeLogoutIds.has(mapping.pairedShift.id) &&
-        mapping.shift.shiftDirection === ShiftDirection.LOGIN &&
-        mapping.pairedShift.shiftDirection === ShiftDirection.LOGOUT,
-    );
+      const mappedLogoutTime = this.normalizeTime(
+        mapping.correspondingLogoutShiftTime,
+        'mapped logout time',
+      );
+
+      const matchingLoginShifts = loginShifts.filter(
+        (shift) =>
+          this.normalizeTime(
+            shift.loginTime,
+            'login shift time',
+          ) === mappedLoginTime,
+      );
+
+      const matchingLogoutShifts = logoutShifts.filter(
+        (shift) =>
+          this.normalizeTime(
+            shift.logoutTime,
+            'logout shift time',
+          ) === mappedLogoutTime,
+      );
+
+      for (const loginShift of matchingLoginShifts) {
+        for (const logoutShift of matchingLogoutShifts) {
+          validPairs.push({
+            loginShiftId: loginShift.id,
+            logoutShiftId: logoutShift.id,
+          });
+        }
+      }
+    }
 
     const mappedLoginIds = new Set(
-      validMappings.map((mapping) => mapping.shift.id),
+      validPairs.map((pair) => pair.loginShiftId),
     );
 
     const filteredLoginShifts = loginShifts.filter(
       (shift) => mappedLoginIds.has(shift.id),
     );
-
-    const shiftPairs = validMappings.map((mapping) => ({
-      loginShiftId: mapping.shift.id,
-      logoutShiftId: mapping.pairedShift.id,
-    }));
 
     if (loginShiftId !== undefined) {
       const selectedLoginShift = filteredLoginShifts.find(
@@ -493,31 +698,80 @@ export class ScheduleViewerService {
       interlockLoginLogout: false,
       loginShifts: filteredLoginShifts,
       logoutShifts,
-      shiftPairs,
+      shiftPairs: validPairs,
     };
   }
 
-  // ==========================================
+  // =====================================================
   // SHIFT PAIR MAPPING
-  // CAMPUS-WIDE CONFIGURATION
-  // ==========================================
+  // =====================================================
 
   async getShiftPairs(user: { campusId: number }) {
-    return this.pairShiftMappingRepository.find({
+    const campusId = user.campusId;
+
+    const mappings = await this.pairShiftMappingRepository.find({
       where: {
-        campus: { id: user.campusId },
-        deleted_at: IsNull(),
+        campus: { id: campusId },
+        deletedAt: IsNull(),
       },
       relations: {
         campus: true,
-        shift: true,
-        pairedShift: true,
       },
       order: {
-        shift: {
-          loginTime: 'ASC',
-        },
+        loginShiftTime: 'ASC',
       },
+    });
+
+    const [loginShifts, logoutShifts] = await Promise.all([
+      this.shiftRepository.find({
+        where: {
+          campus: { id: campusId },
+          shiftDirection: ShiftDirection.LOGIN,
+          deleted_at: IsNull(),
+        },
+      }),
+
+      this.shiftRepository.find({
+        where: {
+          campus: { id: campusId },
+          shiftDirection: ShiftDirection.LOGOUT,
+          deleted_at: IsNull(),
+        },
+      }),
+    ]);
+
+    return mappings.map((mapping) => {
+      const loginTime = this.normalizeTime(
+        mapping.loginShiftTime,
+        'mapped login time',
+      );
+
+      const logoutTime = this.normalizeTime(
+        mapping.correspondingLogoutShiftTime,
+        'mapped logout time',
+      );
+
+      const loginShift = loginShifts.find(
+        (shift) =>
+          this.normalizeTime(
+            shift.loginTime,
+            'login shift time',
+          ) === loginTime,
+      );
+
+      const logoutShift = logoutShifts.find(
+        (shift) =>
+          this.normalizeTime(
+            shift.logoutTime,
+            'logout shift time',
+          ) === logoutTime,
+      );
+
+      return {
+        ...mapping,
+        shift: loginShift ?? null,
+        pairedShift: logoutShift ?? null,
+      };
     });
   }
 
@@ -567,41 +821,44 @@ export class ScheduleViewerService {
       );
     }
 
+    const loginShiftTime = this.normalizeTime(
+      loginShift.loginTime,
+      'login shift time',
+    );
+
+    const logoutShiftTime = this.normalizeTime(
+      logoutShift.logoutTime,
+      'logout shift time',
+    );
+
     const existingMapping =
       await this.pairShiftMappingRepository.findOne({
         where: {
           campus: { id: campusId },
-          shift: { id: loginShift.id },
-          deleted_at: IsNull(),
+          loginShiftTime,
+          deletedAt: IsNull(),
         },
       });
 
     if (existingMapping) {
       throw new ConflictException(
-        'A shift pairing already exists for this campus and login shift.',
+        'A shift pairing already exists for this campus and login time.',
       );
     }
 
+    const createdBy = await this.getActorEmployeeCode(user);
+
     const mapping = this.pairShiftMappingRepository.create({
       campus: { id: campusId },
-      shift: loginShift,
-      pairedShift: logoutShift,
-      created_by: String(user.sub),
+      loginShiftTime,
+      correspondingLogoutShiftTime: logoutShiftTime,
+      createdBy,
     });
 
     const savedMapping =
       await this.pairShiftMappingRepository.save(mapping);
 
-    return this.pairShiftMappingRepository.findOne({
-      where: {
-        id: savedMapping.id,
-      },
-      relations: {
-        campus: true,
-        shift: true,
-        pairedShift: true,
-      },
-    });
+    return this.getShiftPairById(campusId, savedMapping.id);
   }
 
   async updateShiftPair(
@@ -615,12 +872,7 @@ export class ScheduleViewerService {
       where: {
         id: mappingId,
         campus: { id: campusId },
-        deleted_at: IsNull(),
-      },
-      relations: {
-        campus: true,
-        shift: true,
-        pairedShift: true,
+        deletedAt: IsNull(),
       },
     });
 
@@ -670,37 +922,50 @@ export class ScheduleViewerService {
       );
     }
 
+    const loginShiftTime = this.normalizeTime(
+      loginShift.loginTime,
+      'login shift time',
+    );
+
+    const logoutShiftTime = this.normalizeTime(
+      logoutShift.logoutTime,
+      'logout shift time',
+    );
+
     const existingMapping =
       await this.pairShiftMappingRepository.findOne({
         where: {
           campus: { id: campusId },
-          shift: { id: loginShift.id },
-          deleted_at: IsNull(),
+          loginShiftTime,
+          deletedAt: IsNull(),
         },
       });
 
     if (existingMapping && existingMapping.id !== mappingId) {
       throw new ConflictException(
-        'A shift pairing already exists for this campus and login shift.',
+        'A shift pairing already exists for this campus and login time.',
       );
     }
 
-    mapping.shift = loginShift;
-    mapping.pairedShift = logoutShift;
-    mapping.updated_by = String(user.sub);
+    mapping.loginShiftTime = loginShiftTime;
+    mapping.correspondingLogoutShiftTime = logoutShiftTime;
 
     await this.pairShiftMappingRepository.save(mapping);
 
-    return this.pairShiftMappingRepository.findOne({
-      where: {
-        id: mapping.id,
-      },
-      relations: {
-        campus: true,
-        shift: true,
-        pairedShift: true,
-      },
+    return this.getShiftPairById(campusId, mapping.id);
+  }
+
+  private async getShiftPairById(
+    campusId: number,
+    mappingId: number,
+  ) {
+    const mappings = await this.getShiftPairs({
+      campusId,
     });
+
+    return mappings.find(
+      (mapping) => mapping.id === mappingId,
+    ) ?? null;
   }
 
   async deleteShiftPair(
@@ -711,7 +976,7 @@ export class ScheduleViewerService {
       where: {
         id: mappingId,
         campus: { id: user.campusId },
-        deleted_at: IsNull(),
+        deletedAt: IsNull(),
       },
     });
 
@@ -721,8 +986,7 @@ export class ScheduleViewerService {
       );
     }
 
-    mapping.deleted_at = new Date();
-    mapping.updated_by = String(user.sub);
+    mapping.deletedAt = new Date();
 
     await this.pairShiftMappingRepository.save(mapping);
 
@@ -732,79 +996,9 @@ export class ScheduleViewerService {
     };
   }
 
-  // ==========================================
-  // DUTY DATE CALCULATION
-  // ==========================================
-
-  private getLogoutDate(
-    loginDate: string,
-    loginShift: Shift | null,
-    logoutShift: Shift | null,
-  ): string | null {
-    if (!logoutShift) {
-      return null;
-    }
-
-    if (!loginShift) {
-      return loginDate;
-    }
-
-    const loginTime = loginShift.loginTime;
-    const logoutTime = logoutShift.logoutTime;
-
-    if (!loginTime) {
-      throw new BadRequestException(
-        'The selected login shift does not have a login time configured.',
-      );
-    }
-
-    if (!logoutTime) {
-      throw new BadRequestException(
-        'The selected logout shift does not have a logout time configured.',
-      );
-    }
-
-    const toMinutes = (time: string, label: string): number => {
-      if (!/^\d{2}:\d{2}$/.test(time)) {
-        throw new BadRequestException(
-          `Invalid ${label}. Expected HH:mm format.`,
-        );
-      }
-
-      const [hours, minutes] = time.split(':').map(Number);
-
-      if (hours > 23 || minutes > 59) {
-        throw new BadRequestException(
-          `Invalid ${label}. Expected a valid time.`,
-        );
-      }
-
-      return hours * 60 + minutes;
-    };
-
-    const loginMinutes = toMinutes(loginTime, 'login time');
-    const logoutMinutes = toMinutes(logoutTime, 'logout time');
-
-    if (loginMinutes === logoutMinutes) {
-      throw new BadRequestException(
-        'Login and logout shifts cannot have the same time.',
-      );
-    }
-
-    if (logoutMinutes < loginMinutes) {
-      const date = new Date(`${loginDate}T00:00:00.000Z`);
-
-      date.setUTCDate(date.getUTCDate() + 1);
-
-      return date.toISOString().slice(0, 10);
-    }
-
-    return loginDate;
-  }
-
-  // ==========================================
+  // =====================================================
   // DUTY SHIFT VALIDATION
-  // ==========================================
+  // =====================================================
 
   private async validateDutyShifts(
     campusId: number,
@@ -824,7 +1018,6 @@ export class ScheduleViewerService {
       );
     }
 
-    // A LOGIN shift is mandatory in both modes.
     if (!loginShiftId) {
       throw new BadRequestException(
         'A login shift is required.',
@@ -851,13 +1044,14 @@ export class ScheduleViewerService {
       );
     }
 
+    this.normalizeTime(
+      loginShift.loginTime,
+      'login shift time',
+    );
+
     let logoutShift: Shift | null = null;
 
-    // ==========================================
-    // INDEPENDENT MODE ON
-    // Both shifts must be independently selected.
-    // ==========================================
-
+    // Independent mode: ON.
     if (policy.interlockLoginLogout) {
       if (!logoutShiftId) {
         throw new BadRequestException(
@@ -885,29 +1079,34 @@ export class ScheduleViewerService {
         );
       }
 
+      this.normalizeTime(
+        logoutShift.logoutTime,
+        'logout shift time',
+      );
+
       return {
         loginShift,
         logoutShift,
       };
     }
 
-    // ==========================================
-    // PAIRED MODE OFF
-    // Automatically resolve mapped LOGOUT shift.
-    // ==========================================
+    // Paired mode: OFF.
+    const loginShiftTime = this.normalizeTime(
+      loginShift.loginTime,
+      'login shift time',
+    );
 
     const pairMapping =
-      await this.pairShiftMappingRepository.findOne({
-        where: {
-          campus: { id: campusId },
-          shift: { id: loginShift.id },
-          deleted_at: IsNull(),
-        },
-        relations: {
-          shift: true,
-          pairedShift: true,
-        },
-      });
+      await this.pairShiftMappingRepository
+        .createQueryBuilder('pairShiftMapping')
+        .innerJoin('pairShiftMapping.campus', 'campus')
+        .where('campus.id = :campusId', { campusId })
+        .andWhere(
+          'CONVERT(varchar(8), pairShiftMapping.login_shift_time, 108) = :loginShiftTime',
+          { loginShiftTime },
+        )
+        .andWhere('pairShiftMapping.deletedAt IS NULL')
+        .getOne();
 
     if (!pairMapping) {
       throw new BadRequestException(
@@ -915,23 +1114,35 @@ export class ScheduleViewerService {
       );
     }
 
-    logoutShift = await this.shiftRepository.findOne({
+    const mappedLogoutTime = this.normalizeTime(
+      pairMapping.correspondingLogoutShiftTime,
+      'mapped logout time',
+    );
+
+    const matchingLogoutShifts = await this.shiftRepository.find({
       where: {
-        id: pairMapping.pairedShift.id,
         campus: { id: campusId },
         shiftDirection: ShiftDirection.LOGOUT,
         deleted_at: IsNull(),
       },
     });
 
-    if (!logoutShift) {
+    const matchingLogoutShift = matchingLogoutShifts.find(
+      (shift) =>
+        this.normalizeTime(
+          shift.logoutTime,
+          'logout shift time',
+        ) === mappedLogoutTime,
+    );
+
+    if (!matchingLogoutShift) {
       throw new BadRequestException(
         'The mapped logout shift is no longer active or valid.',
       );
     }
 
-    // If the caller supplied a logout ID, it must match
-    // the campus-configured mapping.
+    logoutShift = matchingLogoutShift;
+
     if (
       logoutShiftId !== null &&
       logoutShiftId !== logoutShift.id
@@ -947,9 +1158,9 @@ export class ScheduleViewerService {
     };
   }
 
-  // ==========================================
+  // =====================================================
   // CREATE DUTY
-  // ==========================================
+  // =====================================================
 
   async createDuty(
     user: { sub: number; campusId: number },
@@ -976,11 +1187,22 @@ export class ScheduleViewerService {
       dto.loginDate,
     );
 
+    const dayStart = this.createShiftDateTime(
+      dto.loginDate,
+      '00:00:00',
+    );
+
+    const nextDayStart = new Date(dayStart);
+    nextDayStart.setUTCDate(nextDayStart.getUTCDate() + 1);
+
     const existing = await this.employeeScheduleRepository.findOne({
       where: {
         employee: { id: employee.id },
-        scheduleDate: dto.loginDate,
-        deleted_at: IsNull(),
+        loginShiftDatetime: And(
+          MoreThanOrEqual(dayStart),
+          LessThan(nextDayStart),
+        ),
+        deletedAt: IsNull(),
       },
     });
 
@@ -1011,40 +1233,40 @@ export class ScheduleViewerService {
 
     const now = new Date();
 
+    // The authenticated employee code is used for all audit fields.
+    const actorEmployeeCode = await this.getActorEmployeeCode(user);
+
+    const loginShiftDatetime = this.createShiftDateTime(
+      dto.loginDate,
+      loginShift.loginTime,
+    );
+
+    const logoutShiftDatetime = this.createLogoutDateTime(
+      dto.loginDate,
+      loginShift,
+      logoutShift,
+    );
+
     const duty = this.employeeScheduleRepository.create({
       campus: { id: user.campusId },
       project,
       employee,
-      scheduleDate: dto.loginDate,
+
       loginShift,
+      loginShiftDatetime,
+
       logoutShift,
+      logoutShiftDatetime,
 
-      logoutDate: this.getLogoutDate(
-        dto.loginDate,
-        loginShift,
-        logoutShift,
-      ),
+      createdBy: actorEmployeeCode,
 
-      loginStatus: loginShift
-        ? ScheduleStatus.SCHEDULED
-        : null,
+      loginUpdatedAt: now,
+      loginUpdatedBy: actorEmployeeCode,
 
-      logoutStatus: logoutShift
-        ? ScheduleStatus.SCHEDULED
-        : null,
-
-      loginSource: loginShift
-        ? ScheduleSource.MANAGER
-        : null,
-
-      logoutSource: logoutShift
-        ? ScheduleSource.MANAGER
-        : null,
-
-      loginUpdatedAt: loginShift ? now : null,
       logoutUpdatedAt: logoutShift ? now : null,
-
-      created_by: String(user.sub),
+      logoutUpdatedBy: logoutShift
+        ? actorEmployeeCode
+        : null,
     });
 
     const saved = await this.employeeScheduleRepository.save(duty);
@@ -1063,9 +1285,9 @@ export class ScheduleViewerService {
     });
   }
 
-  // ==========================================
-  // DELETE DUTY (SOFT DELETE)
-  // ==========================================
+  // =====================================================
+  // DELETE DUTY
+  // =====================================================
 
   async deleteDuty(
     user: { sub: number; campusId: number },
@@ -1075,7 +1297,7 @@ export class ScheduleViewerService {
       where: {
         id: dutyId,
         campus: { id: user.campusId },
-        deleted_at: IsNull(),
+        deletedAt: IsNull(),
       },
       relations: {
         employee: true,
@@ -1089,17 +1311,7 @@ export class ScheduleViewerService {
       );
     }
 
-    if (
-      duty.loginStatus === ScheduleStatus.CANCELLED &&
-      duty.logoutStatus === ScheduleStatus.CANCELLED
-    ) {
-      throw new BadRequestException(
-        'Cancelled duty cannot be deleted.',
-      );
-    }
-
-    duty.deleted_at = new Date();
-    duty.updated_by = String(user.sub);
+    duty.deletedAt = new Date();
 
     await this.employeeScheduleRepository.save(duty);
 
@@ -1109,9 +1321,9 @@ export class ScheduleViewerService {
     };
   }
 
-  // ==========================================
+  // =====================================================
   // UPDATE DUTY
-  // ==========================================
+  // =====================================================
 
   async updateDuty(
     user: { sub: number; campusId: number },
@@ -1122,7 +1334,7 @@ export class ScheduleViewerService {
       where: {
         id: dutyId,
         campus: { id: user.campusId },
-        deleted_at: IsNull(),
+        deletedAt: IsNull(),
       },
       relations: {
         campus: true,
@@ -1136,15 +1348,6 @@ export class ScheduleViewerService {
     if (!duty) {
       throw new NotFoundException(
         'Duty not found in the selected campus.',
-      );
-    }
-
-    if (
-      duty.loginStatus === ScheduleStatus.CANCELLED &&
-      duty.logoutStatus === ScheduleStatus.CANCELLED
-    ) {
-      throw new BadRequestException(
-        'Cancelled duty cannot be updated.',
       );
     }
 
@@ -1168,18 +1371,31 @@ export class ScheduleViewerService {
       );
     }
 
-    const loginDate = dto.loginDate ?? duty.scheduleDate;
+    const loginDate =
+      dto.loginDate ??
+      this.getDateFromShiftDateTime(duty.loginShiftDatetime);
 
     await this.validateDutyDate(
       user.campusId,
       loginDate,
     );
 
+    const dayStart = this.createShiftDateTime(
+      loginDate,
+      '00:00:00',
+    );
+
+    const nextDayStart = new Date(dayStart);
+    nextDayStart.setUTCDate(nextDayStart.getUTCDate() + 1);
+
     const duplicate = await this.employeeScheduleRepository.findOne({
       where: {
         employee: { id: employeeId },
-        scheduleDate: loginDate,
-        deleted_at: IsNull(),
+        loginShiftDatetime: And(
+          MoreThanOrEqual(dayStart),
+          LessThan(nextDayStart),
+        ),
+        deletedAt: IsNull(),
       },
     });
 
@@ -1221,55 +1437,57 @@ export class ScheduleViewerService {
       employeeChanged ? undefined : duty.project.id,
     );
 
-    const now = new Date();
+    const loginChanged =
+      dto.loginDate !== undefined ||
+      dto.loginShiftId !== undefined;
 
-    duty.campus = { id: user.campusId } as EmployeeSchedule['campus'];
+    const logoutChanged =
+      dto.logoutShiftId !== undefined ||
+      dto.loginShiftId !== undefined ||
+      dto.loginDate !== undefined;
+
+    duty.campus = {
+      id: user.campusId,
+    } as EmployeeSchedule['campus'];
+
     duty.project = project;
     duty.employee = employee;
-    duty.scheduleDate = loginDate;
+
     duty.loginShift = loginShift;
+
+    duty.loginShiftDatetime = this.createShiftDateTime(
+      loginDate,
+      loginShift.loginTime,
+    );
+
     duty.logoutShift = logoutShift;
 
-    duty.logoutDate = this.getLogoutDate(
+    duty.logoutShiftDatetime = this.createLogoutDateTime(
       loginDate,
       loginShift,
       logoutShift,
     );
 
-    if (
-      dto.loginShiftId !== undefined ||
-      dto.loginDate !== undefined
-    ) {
-      duty.loginStatus = loginShift
-        ? ScheduleStatus.SCHEDULED
+    const now = new Date();
+
+    // Resolve employee code only when an audit field needs updating.
+    const actorEmployeeCode =
+      loginChanged || logoutChanged
+        ? await this.getActorEmployeeCode(user)
         : null;
 
-      duty.loginSource = loginShift
-        ? ScheduleSource.MANAGER
-        : null;
-
-      duty.loginUpdatedAt = loginShift ? now : null;
-      duty.loginOverrideReason = null;
+    if (loginChanged) {
+      duty.loginUpdatedAt = now;
+      duty.loginUpdatedBy = actorEmployeeCode!;
     }
 
-    if (
-      dto.logoutShiftId !== undefined ||
-      dto.loginShiftId !== undefined ||
-      dto.loginDate !== undefined
-    ) {
-      duty.logoutStatus = logoutShift
-        ? ScheduleStatus.SCHEDULED
-        : null;
-
-      duty.logoutSource = logoutShift
-        ? ScheduleSource.MANAGER
-        : null;
-
+    if (logoutChanged) {
       duty.logoutUpdatedAt = logoutShift ? now : null;
-      duty.logoutOverrideReason = null;
-    }
 
-    duty.updated_by = String(user.sub);
+      duty.logoutUpdatedBy = logoutShift
+        ? actorEmployeeCode!
+        : null;
+    }
 
     await this.employeeScheduleRepository.save(duty);
 
