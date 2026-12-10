@@ -29,6 +29,10 @@ export class BulkAssignTeamScheduleDto {
   @Min(1)
   loginShiftId?: number | null;
 
+    @IsOptional()
+  @IsIn(['LOGIN', 'LOGOUT', 'BOTH'])
+  clearScope?: 'LOGIN' | 'LOGOUT' | 'BOTH';
+  
   @IsOptional()
   @IsInt()
   @Min(1)

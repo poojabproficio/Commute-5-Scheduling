@@ -160,111 +160,60 @@ export class ScheduleViewerService {
   private getDateFromShiftDateTime(value: Date): string {
     const date = new Date(value);
 
-    const year = date.getUTCFullYear();
-    const month = String(date.getUTCMonth() + 1).padStart(2, '0');
-    const day = String(date.getUTCDate()).padStart(2, '0');
-
-    return `${year}-${month}-${day}`;
+    return [
+      date.getUTCFullYear(),
+      String(date.getUTCMonth() + 1).padStart(2, '0'),
+      String(date.getUTCDate()).padStart(2, '0'),
+    ].join('-');
   }
 
-  // =====================================================
-  // AUDIT HELPER
-  // =====================================================
+  private getTimeFromShiftDateTime(value: Date): string {
+    const date = new Date(value);
+
+    return [
+      String(date.getUTCHours()).padStart(2, '0'),
+      String(date.getUTCMinutes()).padStart(2, '0'),
+      String(date.getUTCSeconds()).padStart(2, '0'),
+    ].join(':');
+  }
 
   /**
-   * Returns the authenticated employee code.
+   * Reconstructs the Shift object from the stored datetime.
    *
-   * All employee_schedule audit fields store employee codes:
-   * created_by
-   * login_updated_by
-   * logout_updated_by
+   * employee_schedule stores the datetime only, not the Shift ID.
+   * Therefore, the shift is identified by matching its configured time.
    */
-  private async getActorEmployeeCode(
-    user: { sub: number; campusId: number },
-  ): Promise<string> {
-    const employee = await this.employeeRepository.findOne({
-      where: {
-        id: user.sub,
-        campus: { id: user.campusId },
-        deleted_at: IsNull(),
-      },
-    });
-
-    if (!employee) {
-      throw new BadRequestException(
-        'Unable to identify the authenticated employee for audit information.',
-      );
-    }
-
-    if (!employee.employeeId) {
-      throw new BadRequestException(
-        'The authenticated employee does not have an employee code.',
-      );
-    }
-
-    return employee.employeeId;
-  }
-
-  private getLogoutShiftDate(
-    loginDate: string,
-    loginShift: Shift,
-    logoutShift: Shift | null,
-  ): string | null {
-    if (!logoutShift) {
+  private getShiftFromDateTime(
+    shifts: Shift[],
+    value: Date | null,
+    direction: ShiftDirection,
+  ): Shift | null {
+    if (!value) {
       return null;
     }
 
-    const loginTime = this.normalizeTime(
-      loginShift.loginTime,
-      'login shift time',
-    );
+    const storedTime = this.getTimeFromShiftDateTime(value);
 
-    const logoutTime = this.normalizeTime(
-      logoutShift.logoutTime,
-      'logout shift time',
-    );
+    return (
+      shifts.find((shift) => {
+        const configuredTime =
+          direction === ShiftDirection.LOGIN
+            ? shift.loginTime
+            : shift.logoutTime;
 
-    const loginMinutes = this.timeToMinutes(loginTime);
-    const logoutMinutes = this.timeToMinutes(logoutTime);
+        if (!configuredTime) {
+          return false;
+        }
 
-    if (loginMinutes === logoutMinutes) {
-      throw new BadRequestException(
-        'Login and logout shifts cannot have the same time.',
-      );
-    }
-
-    if (logoutMinutes < loginMinutes) {
-      const date = new Date(`${loginDate}T00:00:00.000Z`);
-      date.setUTCDate(date.getUTCDate() + 1);
-
-      return date.toISOString().slice(0, 10);
-    }
-
-    return loginDate;
-  }
-
-  private createLogoutDateTime(
-    loginDate: string,
-    loginShift: Shift,
-    logoutShift: Shift | null,
-  ): Date | null {
-    if (!logoutShift) {
-      return null;
-    }
-
-    const logoutDate = this.getLogoutShiftDate(
-      loginDate,
-      loginShift,
-      logoutShift,
-    );
-
-    if (!logoutDate) {
-      return null;
-    }
-
-    return this.createShiftDateTime(
-      logoutDate,
-      logoutShift.logoutTime,
+        return (
+          this.normalizeTime(
+            configuredTime,
+            direction === ShiftDirection.LOGIN
+              ? 'login shift time'
+              : 'logout shift time',
+          ) === storedTime
+        );
+      }) ?? null
     );
   }
 
@@ -294,6 +243,109 @@ export class ScheduleViewerService {
       startDateTime,
       endExclusive,
     };
+  }
+
+  private getLogoutDate(
+    loginDate: string,
+    loginShift: Shift | null,
+    logoutShift: Shift | null,
+  ): string | null {
+    if (!logoutShift) {
+      return null;
+    }
+
+    const logoutTime = this.normalizeTime(
+      logoutShift.logoutTime,
+      'logout shift time',
+    );
+
+    if (!loginShift) {
+      return loginDate;
+    }
+
+    const loginTime = this.normalizeTime(
+      loginShift.loginTime,
+      'login shift time',
+    );
+
+    const loginMinutes = this.timeToMinutes(loginTime);
+    const logoutMinutes = this.timeToMinutes(logoutTime);
+
+    if (loginMinutes === logoutMinutes) {
+      throw new BadRequestException(
+        'Login and logout shifts cannot have the same time.',
+      );
+    }
+
+    if (logoutMinutes < loginMinutes) {
+      const date = new Date(`${loginDate}T00:00:00.000Z`);
+      date.setUTCDate(date.getUTCDate() + 1);
+
+      return date.toISOString().slice(0, 10);
+    }
+
+    return loginDate;
+  }
+
+  private createLogoutDateTime(
+    loginDate: string,
+    loginShift: Shift | null,
+    logoutShift: Shift | null,
+  ): Date | null {
+    if (!logoutShift) {
+      return null;
+    }
+
+    const logoutDate = this.getLogoutDate(
+      loginDate,
+      loginShift,
+      logoutShift,
+    );
+
+    if (!logoutDate) {
+      return null;
+    }
+
+    return this.createShiftDateTime(
+      logoutDate,
+      logoutShift.logoutTime,
+    );
+  }
+
+  // =====================================================
+  // AUDIT HELPER
+  // =====================================================
+
+  /**
+   * employee_schedule audit fields store employee codes:
+   * created_by
+   * login_updated_by
+   * logout_updated_by
+   */
+  private async getActorEmployeeCode(
+    user: { sub: number; campusId: number },
+  ): Promise<string> {
+    const employee = await this.employeeRepository.findOne({
+      where: {
+        id: user.sub,
+        campus: { id: user.campusId },
+        deleted_at: IsNull(),
+      },
+    });
+
+    if (!employee) {
+      throw new BadRequestException(
+        'Unable to identify the authenticated employee for audit information.',
+      );
+    }
+
+    if (!employee.employeeId) {
+      throw new BadRequestException(
+        'The authenticated employee does not have an employee code.',
+      );
+    }
+
+    return employee.employeeId;
   }
 
   // =====================================================
@@ -384,14 +436,21 @@ export class ScheduleViewerService {
   }
 
   // =====================================================
-  // PROJECT ASSIGNMENT
+  // PROJECT MEMBERSHIP VALIDATION
   // =====================================================
 
+  /**
+   * Project ID is used only to validate project membership.
+   * It is NOT saved in employee_schedule.
+   *
+   * If an employee belongs to multiple projects, the caller
+   * must supply projectId because the schedule row cannot
+   * identify which project it belongs to.
+   */
   private async resolveEmployeeProject(
     employeeId: number,
     campusId: number,
     requestedProjectId?: number | null,
-    existingProjectId?: number | null,
   ): Promise<Project> {
     const mappings = await this.projectEmployeeMappingRepository.find({
       where: {
@@ -425,17 +484,11 @@ export class ScheduleViewerService {
       requestedProjectId !== null
     ) {
       selectedProjectId = requestedProjectId;
-    } else if (
-      existingProjectId !== undefined &&
-      existingProjectId !== null &&
-      distinctProjects.has(existingProjectId)
-    ) {
-      selectedProjectId = existingProjectId;
     } else if (distinctProjects.size === 1) {
       selectedProjectId = [...distinctProjects.keys()][0];
     } else {
       throw new BadRequestException(
-        'This employee is assigned to multiple projects. Please select a project before saving the schedule.',
+        'This employee is assigned to multiple projects. Please provide projectId when saving the schedule.',
       );
     }
 
@@ -464,53 +517,69 @@ export class ScheduleViewerService {
     const { startDateTime, endExclusive } =
       this.getDateTimeRange(startDate, endDate);
 
-    const employees = await this.employeeRepository.find({
-      where: {
-        campus: { id: campusId },
-        deleted_at: IsNull(),
-      },
-      order: {
-        employeeName: 'ASC',
-      },
-    });
+    const [
+      employees,
+      shifts,
+      schedules,
+      policy,
+      holidays,
+    ] = await Promise.all([
+      this.employeeRepository.find({
+        where: {
+          campus: { id: campusId },
+          deleted_at: IsNull(),
+        },
+        order: {
+          employeeName: 'ASC',
+        },
+      }),
 
-    const shifts = await this.shiftRepository.find({
-      where: {
-        campus: { id: campusId },
-        deleted_at: IsNull(),
-      },
-      order: {
-        loginTime: 'ASC',
-      },
-    });
+      this.shiftRepository.find({
+        where: {
+          campus: { id: campusId },
+          deleted_at: IsNull(),
+        },
+        order: {
+          loginTime: 'ASC',
+        },
+      }),
 
-    const schedules = await this.employeeScheduleRepository.find({
-      where: {
-        campus: { id: campusId },
-        loginShiftDatetime: And(
-          MoreThanOrEqual(startDateTime),
-          LessThan(endExclusive),
-        ),
-        deletedAt: IsNull(),
-      },
-      relations: {
-        campus: true,
-        project: true,
-        employee: true,
-        loginShift: true,
-        logoutShift: true,
-      },
-      order: {
-        loginShiftDatetime: 'ASC',
-      },
-    });
+      this.employeeScheduleRepository.find({
+        where: {
+          campus: { id: campusId },
+          loginShiftDatetime: And(
+            MoreThanOrEqual(startDateTime),
+            LessThan(endExclusive),
+          ),
+          deletedAt: IsNull(),
+        },
+        relations: {
+          campus: true,
+          employee: true,
+        },
+        order: {
+          loginShiftDatetime: 'ASC',
+        },
+      }),
 
-    const policy = await this.scheduleRepository.findOne({
-      where: {
-        campusId,
-        deleted_at: IsNull(),
-      },
-    });
+      this.scheduleRepository.findOne({
+        where: {
+          campusId,
+          deleted_at: IsNull(),
+        },
+      }),
+
+      this.holidayRepository.find({
+        where: {
+          campus: { id: campusId },
+          date: Between(startDate, endDate),
+          deleted_at: IsNull(),
+        },
+        order: {
+          date: 'ASC',
+        },
+      }),
+    ]);
 
     if (!policy) {
       throw new NotFoundException(
@@ -518,16 +587,21 @@ export class ScheduleViewerService {
       );
     }
 
-    const holidays = await this.holidayRepository.find({
-      where: {
-        campus: { id: campusId },
-        date: Between(startDate, endDate),
-        deleted_at: IsNull(),
-      },
-      order: {
-        date: 'ASC',
-      },
-    });
+    // Reconstruct shift objects from the stored datetimes.
+    const schedulesWithShifts = schedules.map((schedule) => ({
+      ...schedule,
+      loginShift: this.getShiftFromDateTime(
+        shifts,
+        schedule.loginShiftDatetime,
+        ShiftDirection.LOGIN,
+      ),
+      logoutShift: this.getShiftFromDateTime(
+        shifts,
+        schedule.logoutShiftDatetime,
+        ShiftDirection.LOGOUT,
+      ),
+      project: null,
+    }));
 
     return {
       campusId,
@@ -537,7 +611,7 @@ export class ScheduleViewerService {
       },
       employees,
       shifts,
-      schedules,
+      schedules: schedulesWithShifts,
       policy,
       holidays,
     };
@@ -1051,7 +1125,7 @@ export class ScheduleViewerService {
 
     let logoutShift: Shift | null = null;
 
-    // Independent mode: ON.
+    // Interlock ON: independent login/logout selection.
     if (policy.interlockLoginLogout) {
       if (!logoutShiftId) {
         throw new BadRequestException(
@@ -1090,7 +1164,7 @@ export class ScheduleViewerService {
       };
     }
 
-    // Paired mode: OFF.
+    // Interlock OFF: logout is resolved from campus pairing.
     const loginShiftTime = this.normalizeTime(
       loginShift.loginTime,
       'login shift time',
@@ -1197,6 +1271,7 @@ export class ScheduleViewerService {
 
     const existing = await this.employeeScheduleRepository.findOne({
       where: {
+        campus: { id: user.campusId },
         employee: { id: employee.id },
         loginShiftDatetime: And(
           MoreThanOrEqual(dayStart),
@@ -1218,6 +1293,7 @@ export class ScheduleViewerService {
       }
     ).projectId;
 
+    // Validate membership. Do not save the Project relation.
     const project = await this.resolveEmployeeProject(
       employee.id,
       user.campusId,
@@ -1232,8 +1308,6 @@ export class ScheduleViewerService {
       );
 
     const now = new Date();
-
-    // The authenticated employee code is used for all audit fields.
     const actorEmployeeCode = await this.getActorEmployeeCode(user);
 
     const loginShiftDatetime = this.createShiftDateTime(
@@ -1249,13 +1323,11 @@ export class ScheduleViewerService {
 
     const duty = this.employeeScheduleRepository.create({
       campus: { id: user.campusId },
-      project,
       employee,
 
-      loginShift,
-      loginShiftDatetime,
+      scheduleDate: dto.loginDate,
 
-      logoutShift,
+      loginShiftDatetime,
       logoutShiftDatetime,
 
       createdBy: actorEmployeeCode,
@@ -1271,18 +1343,20 @@ export class ScheduleViewerService {
 
     const saved = await this.employeeScheduleRepository.save(duty);
 
-    return this.employeeScheduleRepository.findOne({
-      where: {
-        id: saved.id,
-      },
-      relations: {
-        campus: true,
-        project: true,
-        employee: true,
-        loginShift: true,
-        logoutShift: true,
-      },
-    });
+    return {
+      ...(await this.employeeScheduleRepository.findOne({
+        where: {
+          id: saved.id,
+        },
+        relations: {
+          campus: true,
+          employee: true,
+        },
+      })),
+      project,
+      loginShift,
+      logoutShift,
+    };
   }
 
   // =====================================================
@@ -1301,7 +1375,7 @@ export class ScheduleViewerService {
       },
       relations: {
         employee: true,
-        project: true,
+        campus: true,
       },
     });
 
@@ -1338,10 +1412,7 @@ export class ScheduleViewerService {
       },
       relations: {
         campus: true,
-        project: true,
         employee: true,
-        loginShift: true,
-        logoutShift: true,
       },
     });
 
@@ -1373,7 +1444,9 @@ export class ScheduleViewerService {
 
     const loginDate =
       dto.loginDate ??
-      this.getDateFromShiftDateTime(duty.loginShiftDatetime);
+      (duty.loginShiftDatetime
+        ? this.getDateFromShiftDateTime(duty.loginShiftDatetime)
+        : duty.scheduleDate);
 
     await this.validateDutyDate(
       user.campusId,
@@ -1390,6 +1463,7 @@ export class ScheduleViewerService {
 
     const duplicate = await this.employeeScheduleRepository.findOne({
       where: {
+        campus: { id: user.campusId },
         employee: { id: employeeId },
         loginShiftDatetime: And(
           MoreThanOrEqual(dayStart),
@@ -1405,21 +1479,41 @@ export class ScheduleViewerService {
       );
     }
 
+    // Reconstruct the current shift IDs from their stored datetimes.
+    const activeShifts = await this.shiftRepository.find({
+      where: {
+        campus: { id: user.campusId },
+        deleted_at: IsNull(),
+      },
+    });
+
+    const currentLoginShift = this.getShiftFromDateTime(
+      activeShifts,
+      duty.loginShiftDatetime,
+      ShiftDirection.LOGIN,
+    );
+
+    const currentLogoutShift = this.getShiftFromDateTime(
+      activeShifts,
+      duty.logoutShiftDatetime,
+      ShiftDirection.LOGOUT,
+    );
+
     const loginShiftId =
       dto.loginShiftId !== undefined
         ? dto.loginShiftId
-        : duty.loginShift?.id ?? null;
+        : currentLoginShift?.id ?? null;
 
     const logoutShiftId =
       dto.logoutShiftId !== undefined
         ? dto.logoutShiftId
-        : duty.logoutShift?.id ?? null;
+        : currentLogoutShift?.id ?? null;
 
     const { loginShift, logoutShift } =
       await this.validateDutyShifts(
         user.campusId,
-        loginShiftId ?? null,
-        logoutShiftId ?? null,
+        loginShiftId,
+        logoutShiftId,
       );
 
     const requestedProjectId = (
@@ -1428,39 +1522,26 @@ export class ScheduleViewerService {
       }
     ).projectId;
 
-    const employeeChanged = employeeId !== duty.employee.id;
-
+    // Project is validated but is not stored on employee_schedule.
     const project = await this.resolveEmployeeProject(
       employee.id,
       user.campusId,
       requestedProjectId,
-      employeeChanged ? undefined : duty.project.id,
     );
 
-    const loginChanged =
-      dto.loginDate !== undefined ||
-      dto.loginShiftId !== undefined;
-
-    const logoutChanged =
-      dto.logoutShiftId !== undefined ||
-      dto.loginShiftId !== undefined ||
-      dto.loginDate !== undefined;
+    const employeeChanged = employeeId !== duty.employee.id;
 
     duty.campus = {
       id: user.campusId,
     } as EmployeeSchedule['campus'];
 
-    duty.project = project;
     duty.employee = employee;
-
-    duty.loginShift = loginShift;
+    duty.scheduleDate = loginDate;
 
     duty.loginShiftDatetime = this.createShiftDateTime(
       loginDate,
       loginShift.loginTime,
     );
-
-    duty.logoutShift = logoutShift;
 
     duty.logoutShiftDatetime = this.createLogoutDateTime(
       loginDate,
@@ -1468,9 +1549,19 @@ export class ScheduleViewerService {
       logoutShift,
     );
 
+    const loginChanged =
+      dto.loginDate !== undefined ||
+      dto.loginShiftId !== undefined ||
+      employeeChanged;
+
+    const logoutChanged =
+      dto.logoutShiftId !== undefined ||
+      dto.loginShiftId !== undefined ||
+      dto.loginDate !== undefined ||
+      employeeChanged;
+
     const now = new Date();
 
-    // Resolve employee code only when an audit field needs updating.
     const actorEmployeeCode =
       loginChanged || logoutChanged
         ? await this.getActorEmployeeCode(user)
@@ -1483,7 +1574,6 @@ export class ScheduleViewerService {
 
     if (logoutChanged) {
       duty.logoutUpdatedAt = logoutShift ? now : null;
-
       duty.logoutUpdatedBy = logoutShift
         ? actorEmployeeCode!
         : null;
@@ -1491,17 +1581,19 @@ export class ScheduleViewerService {
 
     await this.employeeScheduleRepository.save(duty);
 
-    return this.employeeScheduleRepository.findOne({
-      where: {
-        id: duty.id,
-      },
-      relations: {
-        campus: true,
-        project: true,
-        employee: true,
-        loginShift: true,
-        logoutShift: true,
-      },
-    });
+    return {
+      ...(await this.employeeScheduleRepository.findOne({
+        where: {
+          id: duty.id,
+        },
+        relations: {
+          campus: true,
+          employee: true,
+        },
+      })),
+      project,
+      loginShift,
+      logoutShift,
+    };
   }
 }

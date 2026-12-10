@@ -1,9 +1,8 @@
-
-
 import {
   Controller,
   Get,
   Post,
+  Patch,
   Param,
   ParseIntPipe,
   Query,
@@ -26,6 +25,7 @@ import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard.js';
 
 import { BulkSaveTeamScheduleDto } from './dto/bulk-save-team-schedule.dto.js';
 import { BulkAssignTeamScheduleDto } from './dto/bulk-assign-team-schedule.dto.js';
+import { UpdateTeamScheduleAssignmentDto } from './dto/update-team-schedule-assignment.dto.js';
 
 // =========================================================
 // AUTHENTICATED REQUEST TYPE
@@ -160,6 +160,26 @@ export class TeamSchedulingController {
       dto,
     );
   }
+
+
+  
+  // PATCH /team-scheduling/projects/:projectId/assignments/:employeeId
+  @Patch('projects/:projectId/assignments/:employeeId')
+  async updateAssignment(
+    @Req() req: TeamSchedulingRequest,
+    @Param('projectId', ParseIntPipe) projectId: number,
+    @Param('employeeId', ParseIntPipe) employeeId: number,
+    @Body() dto: UpdateTeamScheduleAssignmentDto,
+  ) {
+    return this.teamSchedulingService.updateTeamScheduleAssignment(
+      req.user,
+      projectId,
+      employeeId,
+      dto,
+    );
+  }
+
+  
   // =======================================================
   // BULK SAVE PROJECT WEEK
   // POST /team-scheduling/projects/:projectId/bulk-save

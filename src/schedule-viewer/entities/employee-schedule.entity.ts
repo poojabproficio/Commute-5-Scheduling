@@ -8,8 +8,6 @@ import {
 } from 'typeorm';
 
 import { Employee } from '../../Employee/entities/employee.entity.js';
-import { Shift } from '../../Shift/entities/shift.entity.js';
-import { Project } from '../../team-scheduling/entities/project.entity.js';
 import { Campus } from '../../campus/entities/campus.entity.js';
 
 @Entity('employee_schedule')
@@ -45,24 +43,22 @@ export class EmployeeSchedule {
   @JoinColumn({ name: 'campus_id' })
   campus!: Campus;
 
-  @ManyToOne(() => Project, { nullable: false })
-  @JoinColumn({ name: 'project_id' })
-  project!: Project;
-
   @ManyToOne(() => Employee, { nullable: false })
   @JoinColumn({ name: 'employee_id' })
   employee!: Employee;
 
-  @ManyToOne(() => Shift, { nullable: false })
-  @JoinColumn({ name: 'login_shift_id' })
-  loginShift!: Shift;
+  // Calendar day this row belongs to
+  @Column({ name: 'schedule_date', type: 'date' })
+  scheduleDate!: string;
 
+  // LOGIN SIDE
   @Column({
     name: 'login_shift_datetime',
     type: 'datetime2',
     precision: 0,
+    nullable: true,
   })
-  loginShiftDatetime!: Date;
+  loginShiftDatetime!: Date | null;
 
   @Column({
     name: 'login_updated_at',
@@ -72,7 +68,6 @@ export class EmployeeSchedule {
   })
   loginUpdatedAt!: Date | null;
 
-  // Employee code of the person who updated login
   @Column({
     name: 'login_updated_by',
     type: 'varchar',
@@ -81,10 +76,7 @@ export class EmployeeSchedule {
   })
   loginUpdatedBy!: string | null;
 
-  @ManyToOne(() => Shift, { nullable: true })
-  @JoinColumn({ name: 'logout_shift_id' })
-  logoutShift!: Shift | null;
-
+  // LOGOUT SIDE
   @Column({
     name: 'logout_shift_datetime',
     type: 'datetime2',
@@ -101,7 +93,6 @@ export class EmployeeSchedule {
   })
   logoutUpdatedAt!: Date | null;
 
-  // Employee code of the person who updated logout
   @Column({
     name: 'logout_updated_by',
     type: 'varchar',
