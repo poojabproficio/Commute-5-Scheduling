@@ -56,7 +56,7 @@ export class PairShiftMapping {
     type: 'time',
     precision: 0,
   })
-  loginShiftTime!: string;
+loginShiftTime!: string | Date;
 
   // Corresponding campus-wide LOGOUT time
   @Column({
@@ -64,5 +64,5 @@ export class PairShiftMapping {
     type: 'time',
     precision: 0,
   })
-  correspondingLogoutShiftTime!: string;
+correspondingLogoutShiftTime!: string | Date;
 }

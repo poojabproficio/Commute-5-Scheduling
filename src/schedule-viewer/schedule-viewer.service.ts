@@ -94,14 +94,32 @@ export class ScheduleViewerService {
     }
   }
 
+  /**
+   * Normalizes a SQL TIME value to HH:mm:ss.
+   * Handles both string values and Date values returned by the driver.
+   */
   private normalizeTime(
-    time: string | null | undefined,
+    time: string | Date | null | undefined,
     label: string,
   ): string {
-    if (!time) {
+    if (time === null || time === undefined || time === '') {
       throw new BadRequestException(
         `The selected ${label} does not have a time configured.`,
       );
+    }
+
+    if (time instanceof Date) {
+      if (Number.isNaN(time.getTime())) {
+        throw new BadRequestException(
+          `Invalid ${label}. Please provide a valid time.`,
+        );
+      }
+
+      const hours = String(time.getHours()).padStart(2, '0');
+      const minutes = String(time.getMinutes()).padStart(2, '0');
+      const seconds = String(time.getSeconds()).padStart(2, '0');
+
+      return `${hours}:${minutes}:${seconds}`;
     }
 
     const match = /^(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(time);
@@ -123,6 +141,15 @@ export class ScheduleViewerService {
     }
 
     return `${match[1]}:${match[2]}:${String(seconds).padStart(2, '0')}`;
+  }
+
+  /**
+   * Converts HH:mm:ss into a JavaScript Date for SQL Server TIME parameters.
+   */
+  private toSqlTime(time: string): Date {
+    const [hours, minutes, seconds] = time.split(':').map(Number);
+
+    return new Date(1970, 0, 1, hours, minutes, seconds);
   }
 
   private timeToMinutes(time: string): number {
@@ -179,9 +206,7 @@ export class ScheduleViewerService {
 
   /**
    * Reconstructs the Shift object from the stored datetime.
-   *
    * employee_schedule stores the datetime only, not the Shift ID.
-   * Therefore, the shift is identified by matching its configured time.
    */
   private getShiftFromDateTime(
     shifts: Shift[],
@@ -318,9 +343,7 @@ export class ScheduleViewerService {
 
   /**
    * employee_schedule audit fields store employee codes:
-   * created_by
-   * login_updated_by
-   * logout_updated_by
+   * created_by, login_updated_by, logout_updated_by.
    */
   private async getActorEmployeeCode(
     user: { sub: number; campusId: number },
@@ -347,7 +370,24 @@ export class ScheduleViewerService {
 
     return employee.employeeId;
   }
+private getPairMappingCreatedBy(user: {
+  accountType?: string;
+  employeeId?: string;
+  username?: string;
+}): string {
+  const actor =
+    user.accountType === 'EMPLOYEE'
+      ? user.employeeId
+      : user.username;
 
+  if (!actor) {
+    throw new BadRequestException(
+      'Unable to identify the authenticated user for shift pairing audit information.',
+    );
+  }
+
+  return actor;
+}
   // =====================================================
   // DATE VALIDATION
   // =====================================================
@@ -442,10 +482,6 @@ export class ScheduleViewerService {
   /**
    * Project ID is used only to validate project membership.
    * It is NOT saved in employee_schedule.
-   *
-   * If an employee belongs to multiple projects, the caller
-   * must supply projectId because the schedule row cannot
-   * identify which project it belongs to.
    */
   private async resolveEmployeeProject(
     employeeId: number,
@@ -587,7 +623,6 @@ export class ScheduleViewerService {
       );
     }
 
-    // Reconstruct shift objects from the stored datetimes.
     const schedulesWithShifts = schedules.map((schedule) => ({
       ...schedule,
       loginShift: this.getShiftFromDateTime(
@@ -849,10 +884,16 @@ export class ScheduleViewerService {
     });
   }
 
-  async createShiftPair(
-    user: { sub: number; campusId: number },
-    dto: CreateShiftPairDto,
-  ) {
+async createShiftPair(
+  user: {
+    sub: number;
+    campusId: number;
+    accountType?: string;
+    employeeId?: string;
+    username?: string;
+  },
+  dto: CreateShiftPairDto,
+) {
     const campusId = user.campusId;
 
     const loginShift = await this.shiftRepository.findOne({
@@ -905,11 +946,15 @@ export class ScheduleViewerService {
       'logout shift time',
     );
 
+    // Convert strings to Date values for SQL Server TIME parameters.
+    const loginSqlTime = this.toSqlTime(loginShiftTime);
+    const logoutSqlTime = this.toSqlTime(logoutShiftTime);
+
     const existingMapping =
       await this.pairShiftMappingRepository.findOne({
         where: {
           campus: { id: campusId },
-          loginShiftTime,
+          loginShiftTime: loginSqlTime,
           deletedAt: IsNull(),
         },
       });
@@ -920,12 +965,11 @@ export class ScheduleViewerService {
       );
     }
 
-    const createdBy = await this.getActorEmployeeCode(user);
-
+    const createdBy = this.getPairMappingCreatedBy(user);
     const mapping = this.pairShiftMappingRepository.create({
       campus: { id: campusId },
-      loginShiftTime,
-      correspondingLogoutShiftTime: logoutShiftTime,
+      loginShiftTime: loginSqlTime,
+      correspondingLogoutShiftTime: logoutSqlTime,
       createdBy,
     });
 
@@ -1006,11 +1050,15 @@ export class ScheduleViewerService {
       'logout shift time',
     );
 
+    // Convert strings to Date values for SQL Server TIME parameters.
+    const loginSqlTime = this.toSqlTime(loginShiftTime);
+    const logoutSqlTime = this.toSqlTime(logoutShiftTime);
+
     const existingMapping =
       await this.pairShiftMappingRepository.findOne({
         where: {
           campus: { id: campusId },
-          loginShiftTime,
+          loginShiftTime: loginSqlTime,
           deletedAt: IsNull(),
         },
       });
@@ -1021,8 +1069,8 @@ export class ScheduleViewerService {
       );
     }
 
-    mapping.loginShiftTime = loginShiftTime;
-    mapping.correspondingLogoutShiftTime = logoutShiftTime;
+    mapping.loginShiftTime = loginSqlTime;
+    mapping.correspondingLogoutShiftTime = logoutSqlTime;
 
     await this.pairShiftMappingRepository.save(mapping);
 
@@ -1293,7 +1341,6 @@ export class ScheduleViewerService {
       }
     ).projectId;
 
-    // Validate membership. Do not save the Project relation.
     const project = await this.resolveEmployeeProject(
       employee.id,
       user.campusId,
@@ -1479,7 +1526,6 @@ export class ScheduleViewerService {
       );
     }
 
-    // Reconstruct the current shift IDs from their stored datetimes.
     const activeShifts = await this.shiftRepository.find({
       where: {
         campus: { id: user.campusId },
@@ -1522,7 +1568,6 @@ export class ScheduleViewerService {
       }
     ).projectId;
 
-    // Project is validated but is not stored on employee_schedule.
     const project = await this.resolveEmployeeProject(
       employee.id,
       user.campusId,

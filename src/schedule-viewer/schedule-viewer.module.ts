@@ -21,6 +21,7 @@ import { ProjectEmployeeMapping } from '../team-scheduling/entities/project-empl
 import { ScheduleViewerService } from './schedule-viewer.service.js';
 import { ScheduleViewerController } from './schedule-viewer.controller.js';
 import { UserEmployeeMapping } from '../team-scheduling/entities/user-employee-mapping.entity.js';
+import { AuthModule } from '../auth/auth.module.js';
 @Module({
   imports: [
     TypeOrmModule.forFeature([
@@ -36,6 +37,7 @@ import { UserEmployeeMapping } from '../team-scheduling/entities/user-employee-m
       Holiday,
       RolePermission,
       Permission,
+      AuthModule,
         UserEmployeeMapping,
     ]),
   ],

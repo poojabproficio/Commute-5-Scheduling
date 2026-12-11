@@ -359,40 +359,50 @@ export class TeamSchedulingService {
   // SHIFT DATETIME HELPERS
   // =========================================================
 
-  private normalizeTime(
-    value: string | null | undefined,
-    fieldName: string,
-  ): string {
-    if (!value) {
-      throw new BadRequestException(
-        `${fieldName} is not configured.`,
-      );
-    }
-
-    const match = String(value)
-      .trim()
-      .match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?/);
-
-    if (!match) {
-      throw new BadRequestException(
-        `Invalid ${fieldName}. Expected HH:mm:ss.`,
-      );
-    }
-
-    const hours = Number(match[1]);
-    const minutes = Number(match[2]);
-    const seconds = Number(match[3] ?? 0);
-
-    if (hours > 23 || minutes > 59 || seconds > 59) {
-      throw new BadRequestException(
-        `Invalid ${fieldName}.`,
-      );
-    }
-
-    return [hours, minutes, seconds]
-      .map((part) => String(part).padStart(2, '0'))
-      .join(':');
+ private normalizeTime(
+  time: string | Date | null | undefined,
+  label: string,
+): string {
+  if (time === null || time === undefined || time === '') {
+    throw new BadRequestException(
+      `The selected ${label} does not have a time configured.`,
+    );
   }
+
+  if (time instanceof Date) {
+    if (Number.isNaN(time.getTime())) {
+      throw new BadRequestException(
+        `Invalid ${label}. Please provide a valid time.`,
+      );
+    }
+
+    const hours = String(time.getHours()).padStart(2, '0');
+    const minutes = String(time.getMinutes()).padStart(2, '0');
+    const seconds = String(time.getSeconds()).padStart(2, '0');
+
+    return `${hours}:${minutes}:${seconds}`;
+  }
+
+  const match = /^(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(time);
+
+  if (!match) {
+    throw new BadRequestException(
+      `Invalid ${label}. Expected HH:mm or HH:mm:ss format.`,
+    );
+  }
+
+  const hours = Number(match[1]);
+  const minutes = Number(match[2]);
+  const seconds = Number(match[3] ?? 0);
+
+  if (hours > 23 || minutes > 59 || seconds > 59) {
+    throw new BadRequestException(
+      `Invalid ${label}. Please provide a valid time.`,
+    );
+  }
+
+  return `${match[1]}:${match[2]}:${String(seconds).padStart(2, '0')}`;
+}
 
   private createShiftDateTime(
     date: string,
