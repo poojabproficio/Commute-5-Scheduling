@@ -22,8 +22,6 @@ import { Shift, ShiftDirection } from '../Shift/entities/shift.entity.js';
 import { Schedule } from '../scheduling/entities/scheduling.entity.js';
 import { Holiday } from '../holiday/entities/holiday.entity/holiday.entity.js';
 import { Project } from '../team-scheduling/entities/project.entity.js';
-import { ProjectEmployeeMapping } from '../team-scheduling/entities/project-employee-mapping.entity.js';
-
 import { CreateShiftPairDto } from './dto/create-shift-pair.dto.js';
 import { UpdateShiftPairDto } from './dto/update-shift-pair.dto.js';
 import { EmployeeSchedule } from './entities/employee-schedule.entity.js';
@@ -36,6 +34,9 @@ export class ScheduleViewerService {
   constructor(
     @InjectRepository(Employee)
     private readonly employeeRepository: Repository<Employee>,
+
+    @InjectRepository(Project)
+    private readonly projectRepository: Repository<Project>,
 
     @InjectRepository(Shift)
     private readonly shiftRepository: Repository<Shift>,
@@ -52,9 +53,8 @@ export class ScheduleViewerService {
     @InjectRepository(Holiday)
     private readonly holidayRepository: Repository<Holiday>,
 
-    @InjectRepository(ProjectEmployeeMapping)
-    private readonly projectEmployeeMappingRepository: Repository<ProjectEmployeeMapping>,
-  ) {}
+
+  ) { }
 
   // =====================================================
   // COMMON DATE AND TIME HELPERS
@@ -370,24 +370,24 @@ export class ScheduleViewerService {
 
     return employee.employeeId;
   }
-private getPairMappingCreatedBy(user: {
-  accountType?: string;
-  employeeId?: string;
-  username?: string;
-}): string {
-  const actor =
-    user.accountType === 'EMPLOYEE'
-      ? user.employeeId
-      : user.username;
+  private getPairMappingCreatedBy(user: {
+    accountType?: string;
+    employeeId?: string;
+    username?: string;
+  }): string {
+    const actor =
+      user.accountType === 'EMPLOYEE'
+        ? user.employeeId
+        : user.username;
 
-  if (!actor) {
-    throw new BadRequestException(
-      'Unable to identify the authenticated user for shift pairing audit information.',
-    );
+    if (!actor) {
+      throw new BadRequestException(
+        'Unable to identify the authenticated user for shift pairing audit information.',
+      );
+    }
+
+    return actor;
   }
-
-  return actor;
-}
   // =====================================================
   // DATE VALIDATION
   // =====================================================
@@ -482,63 +482,59 @@ private getPairMappingCreatedBy(user: {
   /**
    * Project ID is used only to validate project membership.
    * It is NOT saved in employee_schedule.
-   */
-  private async resolveEmployeeProject(
-    employeeId: number,
-    campusId: number,
-    requestedProjectId?: number | null,
-  ): Promise<Project> {
-    const mappings = await this.projectEmployeeMappingRepository.find({
-      where: {
-        employee: { id: employeeId },
-        campus: { id: campusId },
-        deleted_at: IsNull(),
-      },
-      relations: {
-        project: true,
-      },
-    });
+   */private async resolveEmployeeProject(
+  employeeId: number,
+  campusId: number,
+  requestedProjectId?: number | null,
+): Promise<Project> {
+  const employee = await this.employeeRepository.findOne({
+    where: {
+      id: employeeId,
+      campus: { id: campusId },
+      deleted_at: IsNull(),
+    },
+  });
 
-    const distinctProjects = new Map<number, Project>();
-
-    for (const mapping of mappings) {
-      if (mapping.project) {
-        distinctProjects.set(mapping.project.id, mapping.project);
-      }
-    }
-
-    if (distinctProjects.size === 0) {
-      throw new BadRequestException(
-        'This employee has no active project mapping in the selected campus. Assign the employee to a project before scheduling.',
-      );
-    }
-
-    let selectedProjectId: number;
-
-    if (
-      requestedProjectId !== undefined &&
-      requestedProjectId !== null
-    ) {
-      selectedProjectId = requestedProjectId;
-    } else if (distinctProjects.size === 1) {
-      selectedProjectId = [...distinctProjects.keys()][0];
-    } else {
-      throw new BadRequestException(
-        'This employee is assigned to multiple projects. Please provide projectId when saving the schedule.',
-      );
-    }
-
-    const selectedProject = distinctProjects.get(selectedProjectId);
-
-    if (!selectedProject) {
-      throw new BadRequestException(
-        'The selected project is not an active project mapping for this employee in the selected campus.',
-      );
-    }
-
-    return selectedProject;
+  if (!employee) {
+    throw new NotFoundException(
+      'Employee not found in the selected campus.',
+    );
   }
 
+  const assignedProjectId = employee.projectId;
+
+  if (!assignedProjectId) {
+    throw new BadRequestException(
+      'This employee does not have a project assigned in the selected campus.',
+    );
+  }
+
+  if (
+    requestedProjectId !== undefined &&
+    requestedProjectId !== null &&
+    requestedProjectId !== assignedProjectId
+  ) {
+    throw new BadRequestException(
+      'The selected project does not match this employee’s assigned project.',
+    );
+  }
+
+  const project = await this.projectRepository.findOne({
+    where: {
+      id: assignedProjectId,
+      campus: { id: campusId },
+      deleted_at: IsNull(),
+    },
+  });
+
+  if (!project) {
+    throw new BadRequestException(
+      'The employee’s assigned project is not active in the selected campus.',
+    );
+  }
+
+  return project;
+}
   // =====================================================
   // SCHEDULE VIEWER
   // =====================================================
@@ -884,16 +880,16 @@ private getPairMappingCreatedBy(user: {
     });
   }
 
-async createShiftPair(
-  user: {
-    sub: number;
-    campusId: number;
-    accountType?: string;
-    employeeId?: string;
-    username?: string;
-  },
-  dto: CreateShiftPairDto,
-) {
+  async createShiftPair(
+    user: {
+      sub: number;
+      campusId: number;
+      accountType?: string;
+      employeeId?: string;
+      username?: string;
+    },
+    dto: CreateShiftPairDto,
+  ) {
     const campusId = user.campusId;
 
     const loginShift = await this.shiftRepository.findOne({
